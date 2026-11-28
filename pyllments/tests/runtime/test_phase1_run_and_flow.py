@@ -666,3 +666,39 @@ async def test_concurrent_astart_cancel_running_and_no_port_or_history_leaks():
     direct = await _gw.submit_message_async("Direct after flow")
     events = [ev async for ev in direct.stream()]
     assert any(ev.type == "done" for ev in events)
+
+
+@pytest.mark.asyncio
+async def test_same_tick_cancel_preserves_already_yielded_usage_chunk():
+    """If an upstream usage chunk completes on the same tick as cancel(), its usage is kept."""
+    waiting_for_usage = asyncio.Event()
+    ready = asyncio.Event()
+
+    async def chunks():
+        yield SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content="Hi", tool_calls=None))]
+        )
+        waiting_for_usage.set()
+        await ready.wait()
+        yield SimpleNamespace(
+            choices=[],
+            usage={"input_tokens": 1200, "output_tokens": 40},
+        )
+
+    msg = MessagePayload(
+        role="assistant", mode="stream", message_coroutine=chunks(), model_name="mock/mock"
+    )
+
+    async def consume():
+        async for _ in msg.model.aiter_events():
+            pass
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(waiting_for_usage.wait(), timeout=2)
+    # Wake the final usage chunk AND cancel on the exact same tick.
+    ready.set()
+    msg.model.cancel()
+    await asyncio.wait_for(task, timeout=2)
+    assert msg.model.usage is not None
+    assert msg.model.usage.input_tokens == 1200
+    assert msg.model.usage.output_tokens == 40

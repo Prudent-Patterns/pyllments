@@ -384,9 +384,11 @@ class MessageModel(Model):
                                     pass
                             elif not next_task.cancelled():
                                 try:
-                                    next_task.exception()
-                                except Exception:
-                                    pass
+                                    chunk = next_task.result()
+                                except (StopAsyncIteration, Exception):
+                                    chunk = None
+                                if chunk is not None:
+                                    self._take_reply_extras(chunk)
                             next_task = None
                             buffer = self._flush_content_buffer(buffer)
                             self._finalize_partial_usage()
@@ -435,9 +437,11 @@ class MessageModel(Model):
                                 pass
                         elif not next_task.cancelled():
                             try:
-                                next_task.exception()
-                            except Exception:
-                                pass
+                                chunk = next_task.result()
+                            except (StopAsyncIteration, Exception):
+                                chunk = None
+                            if chunk is not None:
+                                self._take_reply_extras(chunk)
                     if not cancel_waiter.done():
                         cancel_waiter.cancel()
                         try:
