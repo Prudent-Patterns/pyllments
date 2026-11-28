@@ -160,9 +160,15 @@ async def test_stream_yields_text_and_closes_with_usage(monkeypatch):
 
     assert tokens == ["Hello"]
     assert reply.model.content == "Hello"
-    assert reply.model.usage == {
-        "input_tokens": 10, "cached_input_tokens": 0, "cache_write_tokens": 0, "output_tokens": 3,
-    }
+    assert reply.model.usage is not None
+    assert reply.model.usage.input_tokens == 10
+    assert reply.model.usage.uncached_input_tokens == 10
+    assert reply.model.usage.cached_input_tokens == 0
+    assert reply.model.usage.cache_write_tokens == 0
+    assert reply.model.usage.output_tokens == 3
+    assert reply.model.usage.item == "anthropic/claude-haiku-5-5"
+    assert reply.model.tokens == 3
+    assert reply.model.tokens_source == "reported"
     assert reply.model.reasoning is None
 
 
@@ -181,10 +187,14 @@ async def test_stream_assembles_tool_calls_and_keeps_thinking_for_replay(monkeyp
         {"type": "thinking", "thinking": "", "signature": "sig-1"},
         {"type": "tool_use", "id": "toolu_9", "name": "search", "input": {"q": "pred"}},
     ]}
-    # Anthropic's input_tokens leaves out the cached part; the record counts the whole prompt.
-    assert reply.model.usage == {
-        "input_tokens": 1000, "cached_input_tokens": 900, "cache_write_tokens": 60, "output_tokens": 25,
-    }
+    # Anthropic's input_tokens leaves out the cached part; non-overlapping lines sum to the whole prompt.
+    assert reply.model.usage is not None
+    assert reply.model.usage.uncached_input_tokens == 40
+    assert reply.model.usage.cached_input_tokens == 900
+    assert reply.model.usage.cache_write_tokens == 60
+    assert reply.model.usage.cache_write_5m_tokens == 60
+    assert reply.model.usage.input_tokens == 1000
+    assert reply.model.usage.output_tokens == 25
 
 
 def test_a_reply_with_anthropic_reasoning_goes_back_as_anthropic_returned_it():
@@ -265,7 +275,11 @@ async def test_atomic_reply_reads_blocks_usage_and_record(monkeypatch):
     assert calls[0]["stream"] is False
     assert content == "Looking."
     assert json.loads(reply.model.tool_calls[0]["function"]["arguments"]) == {"q": "x"}
-    assert reply.model.usage["input_tokens"] == 100
+    assert reply.model.usage is not None
+    assert reply.model.usage.input_tokens == 100
+    assert reply.model.usage.uncached_input_tokens == 5
+    assert reply.model.usage.cached_input_tokens == 95
+    assert reply.model.usage.output_tokens == 7
     assert reply.model.reasoning["content"] == response["content"]
 
 

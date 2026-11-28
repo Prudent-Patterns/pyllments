@@ -112,6 +112,7 @@ class ChatGatewayElement(Element):
     def __init__(self, **params):
         super().__init__(**params)
         self.model = ChatGatewayModel(**params)
+        self._pending_abort_tasks: set[asyncio.Task] = set()
         self._setup_ports()
 
     def _setup_ports(self):
@@ -165,20 +166,32 @@ class ChatGatewayElement(Element):
 
         self.ports.add_output(name="assistant_message_output", pack_payload_callback=pack)
 
-    async def _emit_finished_reply(self, turn_id: str, round_index: int) -> None:
+    async def _emit_finished_reply(
+        self, turn_id: str, round_index: int, *, allow_cancelled: bool = False
+    ) -> None:
         """Emit a round's reply as finished, once, whichever path gets here first."""
-        reply = self.model.claim_reply_emission(turn_id, round_index)
+        reply = self.model.claim_reply_emission(
+            turn_id, round_index, allow_cancelled=allow_cancelled
+        )
         if reply is None:
             return
         await self.ports.output["assistant_message_output"].stage_emit(payload=reply)
 
     async def _watch_reply(self, turn_id: str, round_index: int, payload: MessagePayload) -> None:
         """Wait for a live reply to finish, then emit it. Runs as the port's own task."""
-        if not payload.finished:
-            await payload.model.await_ready()
-        if payload.model.cancelled or self.model.is_turn_cancelled(turn_id):
-            return
-        await self._emit_finished_reply(turn_id, round_index)
+        try:
+            if not payload.finished:
+                await payload.model.await_ready()
+            if payload.model.cancelled or self.model.is_turn_cancelled(turn_id):
+                return
+            # A reply that called tools enters history paired with its tool results
+            # when the tool round settles, so cancel never leaves an unanswered call.
+            if self.tools_wired and payload.model.tool_calls:
+                return
+            await self._emit_finished_reply(turn_id, round_index)
+        except Exception as exc:
+            self.logger.error(f"Reply watcher failed for {turn_id}: {exc}")
+            self.model.fail_turn(turn_id, str(exc))
 
     def _assistant_message_input_setup(self):
         async def unpack(payload: MessagePayload):
@@ -226,27 +239,31 @@ class ChatGatewayElement(Element):
                 return
             payload.model.metadata["turn_id"] = turn_id
 
-            verdict = self.model.tool_rounds_over_budget(turn_id)
-            if verdict == "fail":
-                self.model.fail_turn(
-                    turn_id,
-                    f"tool_round_budget_exhausted: the model kept calling tools past "
-                    f"{self.model.max_tool_rounds} rounds",
-                )
-                return
-            if verdict == "deny":
-                payload.model.deny(
-                    reason=(
-                        f"Tool round budget reached ({self.model.max_tool_rounds} rounds). "
-                        "Answer with what you have."
-                    ),
-                    decided_by="gateway",
-                )
-                await self._invoke_hook(self.model.on_tool_use, build_tool_use_review(payload))
-                await self._emit_tool_result_if_active(payload)
-                return
+            try:
+                verdict = self.model.tool_rounds_over_budget(turn_id)
+                if verdict == "fail":
+                    self.model.fail_turn(
+                        turn_id,
+                        f"tool_round_budget_exhausted: the model kept calling tools past "
+                        f"{self.model.max_tool_rounds} rounds",
+                    )
+                    return
+                if verdict == "deny":
+                    payload.model.deny(
+                        reason=(
+                            f"Tool round budget reached ({self.model.max_tool_rounds} rounds). "
+                            "Answer with what you have."
+                        ),
+                        decided_by="gateway",
+                    )
+                    await self._invoke_hook(self.model.on_tool_use, build_tool_use_review(payload))
+                    await self._emit_tool_result_if_active(payload)
+                    return
 
-            await self._handle_tool_use_payload(payload)
+                await self._handle_tool_use_payload(payload)
+            except Exception as exc:
+                self.logger.error(f"Tool round failed for {turn_id}: {exc}")
+                self.model.fail_turn(turn_id, str(exc))
 
         self.ports.add_input(
             name="tool_use_input",
@@ -371,15 +388,21 @@ class ChatGatewayElement(Element):
             await self._emit_tool_result_if_active(payload)
 
     async def _emit_tool_result_if_active(self, payload: ToolUsePayload) -> None:
-        """Notify the application and emit completed active results downstream."""
+        """Notify the application and emit completed active results downstream.
+
+        When a turn was cancelled during a tool round, the reply and its settled
+        tool payload (completed calls kept, open calls marked cancelled) still
+        enter history as a valid pair, without emitting a turn notice or starting
+        another model round.
+        """
         owner = payload.model.metadata.get("execution_owner")
         active = self.model.is_execution_owner_active(owner)
         notice = build_tool_result_notice(payload)
         if not active:
             notice["orphaned"] = True
         await self._invoke_hook(self.model.on_tool_result, notice)
+        turn_id = payload.model.metadata.get("turn_id")
         if active:
-            turn_id = payload.model.metadata.get("turn_id")
             if turn_id:
                 state = self.model.get_turn_state(turn_id)
                 if state is not None and state.rounds:
@@ -394,6 +417,24 @@ class ChatGatewayElement(Element):
             await self.ports.output["tool_result_output"].stage_emit(payload=payload)
             if turn_id:
                 await self._emit_turn_notice(turn_id)
+            return
+
+        if turn_id:
+            state = self.model.get_turn_state(turn_id)
+            if (
+                state is not None
+                and state.cancelled
+                and not state.error
+                and state.rounds > len(state.tool_results)
+            ):
+                round_index = state.rounds - 1
+                reply = state.assistant_messages[round_index]
+                if reply.finished and reply.model.tool_calls:
+                    await self._emit_finished_reply(
+                        turn_id, round_index, allow_cancelled=True
+                    )
+                    self.model.record_tool_results(turn_id, payload)
+                    await self.ports.output["tool_result_output"].stage_emit(payload=payload)
 
     async def _sync_pending_state(
         self,
@@ -501,6 +542,14 @@ class ChatGatewayElement(Element):
         if execution_owner:
             await self._cancel_running_tools(execution_owner)
 
+    async def _drain_pending_aborts(self) -> None:
+        """Wait for any in-flight cancel aborts so settled cancelled results reach history first."""
+        if not self._pending_abort_tasks:
+            return
+        pending = list(self._pending_abort_tasks)
+        await asyncio.gather(*pending, return_exceptions=True)
+        await self.ports.output["tool_result_output"].drain()
+
     async def _prepare_new_user_message(self) -> str:
         """
         Supersede prior tool work before emitting a new user message.
@@ -509,6 +558,7 @@ class ChatGatewayElement(Element):
         branch. Previous permission prompts and running tool calls should no longer
         influence model/history/context state for the new branch.
         """
+        await self._drain_pending_aborts()
         previous_owner, new_owner = self.model.begin_new_execution_branch()
         if previous_owner:
             await self._abort_branch_tool_work(
@@ -672,13 +722,17 @@ class ChatGatewayElement(Element):
             **kwargs,
         )
         self.model.register_turn(turn_id, user_message, facts)
-        await self._invoke_hook(
-            self.model.on_user_message_submitted,
-            user_message,
-            turn_id,
-        )
-        await self.ports.output["message_output"].stage_emit(payload=user_message)
-        await self._emit_turn_notice(turn_id)
+        try:
+            await self._invoke_hook(
+                self.model.on_user_message_submitted,
+                user_message,
+                turn_id,
+            )
+            await self.ports.output["message_output"].stage_emit(payload=user_message)
+            await self._emit_turn_notice(turn_id)
+        except Exception as exc:
+            self.model.fail_turn(turn_id, str(exc))
+            raise
         return TurnHandle(turn_id=turn_id, user_message=user_message, gateway=self)
 
     def submit_message(
@@ -717,14 +771,18 @@ class ChatGatewayElement(Element):
         self.model.register_turn(turn_id, user_message, facts)
 
         async def _emit():
-            await self._prepare_new_user_message()
-            await self._invoke_hook(
-                self.model.on_user_message_submitted,
-                user_message,
-                turn_id,
-            )
-            await self.ports.output["message_output"].stage_emit(payload=user_message)
-            await self._emit_turn_notice(turn_id)
+            try:
+                await self._prepare_new_user_message()
+                await self._invoke_hook(
+                    self.model.on_user_message_submitted,
+                    user_message,
+                    turn_id,
+                )
+                await self.ports.output["message_output"].stage_emit(payload=user_message)
+                await self._emit_turn_notice(turn_id)
+            except Exception as exc:
+                self.logger.error(f"Turn submission failed for {turn_id}: {exc}")
+                self.model.fail_turn(turn_id, str(exc))
 
         schedule_task(_emit())
         return TurnHandle(turn_id=turn_id, user_message=user_message, gateway=self)
@@ -735,9 +793,9 @@ class ChatGatewayElement(Element):
 
         Cancellation stops the linked assistant stream when possible, clears any
         pending tool permission reviews, and forwards cancellation to active tool
-        invocations for the current execution owner. Late tool results can still be
-        observed by ``on_tool_result`` as orphaned notices, but they are suppressed
-        from ``tool_result_output`` so downstream backend flow does not act on them.
+        invocations for the current execution owner. Running tools settle with
+        ``cancelled`` records so history remains paired for the next turn without
+        triggering another model round.
         """
         self.model.cancel_turn(turn_id)
         owner = self.model.current_execution_owner()
@@ -746,4 +804,6 @@ class ChatGatewayElement(Element):
         async def _abort():
             await self._abort_branch_tool_work(owner, reason="Turn cancelled by user")
 
-        schedule_task(_abort())
+        task = schedule_task(_abort())
+        self._pending_abort_tasks.add(task)
+        task.add_done_callback(self._pending_abort_tasks.discard)

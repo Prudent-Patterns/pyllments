@@ -22,6 +22,7 @@ from .history_projection import (
     normalize_projection_tiers,
     payload_token_count,
     project_payload,
+    repair_tool_pairs,
     resolve_tier_interval,
 )
 from .history_store import (
@@ -130,21 +131,44 @@ class HistoryHandlerModel(Model):
         self._refresh_tier_intervals()
 
     async def hydrate_from_store(self):
-        """Load persisted raw records into memory without projection work."""
+        """Load persisted raw records into memory, estimating missing counts and repairing broken tool pairs."""
         if self._history_store is None:
             return
+        entries: List[HistoryEntry] = []
         for record in await self._history_store.load_records():
             payload = record_to_payload(record)
             if payload is None:
                 continue
-            entry = HistoryEntry(
-                payload=payload,
-                raw_token_count=record.raw_token_count,
-                timestamp=record.timestamp,
-                entry_id=record.entry_id,
-                summarized=record.summarized,
-                metadata=record.metadata,
+            payload_tokens = getattr(getattr(payload, "model", None), "tokens", None)
+            if isinstance(payload_tokens, int) and payload_tokens > 0:
+                raw_tokens = payload_tokens
+            elif record.raw_token_count > 0:
+                raw_tokens = record.raw_token_count
+                if hasattr(payload.model, "tokens"):
+                    payload.model.tokens = raw_tokens
+                    if hasattr(payload.model, "tokens_source") and payload.model.tokens_source is None:
+                        payload.model.tokens_source = "estimated"
+            else:
+                raw_tokens = payload_token_count(payload, self.tokenizer_model)
+            entries.append(
+                HistoryEntry(
+                    payload=payload,
+                    raw_token_count=raw_tokens,
+                    timestamp=record.timestamp,
+                    entry_id=record.entry_id,
+                    summarized=record.summarized,
+                    metadata=record.metadata,
+                )
             )
+        entries, repair_stats = repair_tool_pairs(entries, tokenizer_model=self.tokenizer_model)
+        if repair_stats["synthesized_results"] or repair_stats["dropped_orphans"]:
+            if self.logger:
+                self.logger.warning(
+                    "Repaired loaded history tool pairs: synthesized_results={} dropped_orphans={}",
+                    repair_stats["synthesized_results"],
+                    repair_stats["dropped_orphans"],
+                )
+        for entry in entries:
             self._append_to_memory(entry, persist=False)
 
     async def await_store_ready(self):
@@ -170,10 +194,12 @@ class HistoryHandlerModel(Model):
 
     def _append_to_memory(self, entry: HistoryEntry, persist: bool = True):
         if entry.raw_token_count > self.history_token_limit:
-            raise ValueError(
-                f"Token count ({entry.raw_token_count}) exceeds history limit "
-                f"({self.history_token_limit})."
-            )
+            if self.logger:
+                self.logger.warning(
+                    "History entry token count ({}) exceeds history_token_limit ({}); keeping entry.",
+                    entry.raw_token_count,
+                    self.history_token_limit,
+                )
 
         starts_turn = _is_user_message(entry.payload)
         if starts_turn:
@@ -181,7 +207,7 @@ class HistoryHandlerModel(Model):
         entry.turn = self._turn
 
         deleted_entries: List[HistoryEntry] = []
-        while self.history_token_count + entry.raw_token_count > self.history_token_limit:
+        while self.history and self.history_token_count + entry.raw_token_count > self.history_token_limit:
             popped = self.history.popleft()
             self.history_token_count -= popped.raw_token_count
             deleted_entries.append(popped)

@@ -14,7 +14,7 @@ from pyllments.payloads.message.anthropic_messages import (
     to_anthropic_tool_choice,
     to_anthropic_tools,
 )
-from pyllments.payloads.message.usage import usage_record
+from pyllments.payloads.message.usage import Usage, UsageLine, usage_from_counts
 
 ANTHROPIC_VERSION = "2023-06-01"
 THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
@@ -48,15 +48,63 @@ def _profile(model_name: str) -> dict[str, bool]:
     }
 
 
-def _usage(raw: dict[str, Any]) -> dict[str, int]:
-    """Anthropic usage as a usage record; its input_tokens excludes the cached part."""
+def _usage(
+    raw: dict[str, Any],
+    *,
+    item: str = "",
+    default_cache_ttl: str = "5m",
+    include_output: bool = True,
+) -> Usage | None:
+    """Anthropic usage as non-overlapping lines; its input_tokens excludes cached tokens."""
+    if not raw:
+        return None
+    uncached = raw.get("input_tokens") or 0
     read = raw.get("cache_read_input_tokens") or 0
-    written = raw.get("cache_creation_input_tokens") or 0
-    return usage_record(
-        input_tokens=(raw.get("input_tokens") or 0) + read + written,
-        cached_input_tokens=read,
-        cache_write_tokens=written,
-        output_tokens=raw.get("output_tokens"),
+    cache_creation = raw.get("cache_creation")
+    written_5m = 0
+    written_1h = 0
+    total_written = raw.get("cache_creation_input_tokens") or 0
+    if isinstance(cache_creation, dict) and (
+        cache_creation.get("ephemeral_5m_input_tokens")
+        or cache_creation.get("ephemeral_1h_input_tokens")
+    ):
+        written_5m = cache_creation.get("ephemeral_5m_input_tokens") or 0
+        written_1h = cache_creation.get("ephemeral_1h_input_tokens") or 0
+        remainder = max(int(total_written) - int(written_5m) - int(written_1h), 0)
+        if remainder:
+            if default_cache_ttl == "1h":
+                written_1h += remainder
+            else:
+                written_5m += remainder
+    elif total_written:
+        if default_cache_ttl == "1h":
+            written_1h = total_written
+        else:
+            written_5m = total_written
+
+    extra_lines: list[UsageLine] = []
+    server_tool_use = raw.get("server_tool_use")
+    if isinstance(server_tool_use, dict):
+        for tool_key, qty in server_tool_use.items():
+            if isinstance(qty, (int, float)) and not isinstance(qty, bool) and int(qty) > 0:
+                extra_lines.append(
+                    UsageLine(
+                        item=item,
+                        cls=f"server_tool:{tool_key}",
+                        quantity=int(qty),
+                        source="reported",
+                    )
+                )
+
+    return usage_from_counts(
+        item=item,
+        uncached_input=uncached,
+        cache_read=read,
+        cache_write_5m=written_5m,
+        cache_write_1h=written_1h,
+        output=raw.get("output_tokens") if include_output else 0,
+        extra_lines=extra_lines,
+        source="reported",
     )
 
 
@@ -83,7 +131,12 @@ def _report_transformations(transformations: list[dict[str, Any]]) -> None:
         )
 
 
-def _completion(response: dict[str, Any]) -> dict[str, Any]:
+def _completion(
+    response: dict[str, Any],
+    *,
+    item: str = "",
+    default_cache_ttl: str = "5m",
+) -> dict[str, Any]:
     """A non-streamed Messages response in the chat-completions shape MessageModel reads."""
     _report_transformations(response.get("input_transformations") or [])
     if response.get("stop_reason") == "refusal":
@@ -101,7 +154,12 @@ def _completion(response: dict[str, Any]) -> dict[str, Any]:
     ]
     return {
         "choices": [{"message": {"role": "assistant", "content": text, "tool_calls": tool_calls}}],
-        "usage": _usage(response.get("usage") or {}),
+        "usage": _usage(
+            response.get("usage") or {},
+            item=item,
+            default_cache_ttl=default_cache_ttl,
+            include_output=True,
+        ),
         "reasoning": _reasoning(content),
     }
 
@@ -109,7 +167,9 @@ def _completion(response: dict[str, Any]) -> dict[str, Any]:
 class _StreamDecoder:
     """Anthropic stream events as chat-completions chunks, assembling the reply's blocks."""
 
-    def __init__(self):
+    def __init__(self, *, item: str = "", cache_ttl: str = "5m"):
+        self.item = item
+        self.cache_ttl = cache_ttl
         self.blocks: dict[int, dict[str, Any]] = {}
         self.json_parts: dict[int, list[str]] = {}
         self.tool_index: dict[int, int] = {}
@@ -131,6 +191,16 @@ class _StreamDecoder:
             message = event.get("message") or {}
             self.usage.update(message.get("usage") or {})
             self.transformations = message.get("input_transformations") or []
+            # Emit input/cache counts immediately (skipping placeholder output_tokens)
+            # so a stream cancelled or errored mid-way keeps the exact input usage.
+            initial_usage = _usage(
+                self.usage,
+                item=self.item,
+                default_cache_ttl=self.cache_ttl,
+                include_output=False,
+            )
+            if initial_usage is not None:
+                return {"choices": [], "usage": initial_usage}
         elif kind == "content_block_start":
             index = event.get("index", len(self.blocks))
             block = dict(event.get("content_block") or {})
@@ -195,7 +265,12 @@ class _StreamDecoder:
         content = [self.blocks[index] for index in sorted(self.blocks)]
         return {
             "choices": [],
-            "usage": _usage(self.usage),
+            "usage": _usage(
+                self.usage,
+                item=self.item,
+                default_cache_ttl=self.cache_ttl,
+                include_output=True,
+            ),
             "reasoning": _reasoning(content),
         }
 
@@ -332,14 +407,19 @@ class AnthropicChatModel(HttpChatModel):
         url, headers = self._request_target(betas)
         return url, headers, body
 
+    def _item(self) -> str:
+        return self.model_name if "/" in self.model_name else f"anthropic/{self.model_name}"
+
     async def _atomic_response(self, url: str, headers: dict[str, str], body: dict[str, Any]):
         response = await self._http_post(url, headers, body, stream=False)
-        return wrap_json(_completion(response))
+        return wrap_json(
+            _completion(response, item=self._item(), default_cache_ttl=self.cache_ttl)
+        )
 
     async def _stream_events(self, url: str, headers: dict[str, str], body: dict[str, Any]):
         events = await self._http_post(url, headers, body, stream=True)
-        decoder = _StreamDecoder()
-        async for event in events:
+        decoder = _StreamDecoder(item=self._item(), cache_ttl=self.cache_ttl)
+        async for event in self._iter_with_idle_timeout(events):
             chunk = decoder.decode(event)
             if chunk is not None:
                 yield wrap_json(chunk)
@@ -348,12 +428,14 @@ class AnthropicChatModel(HttpChatModel):
 
     def generate_response(self, messages: list[MessagePayload]) -> MessagePayload:
         """Send the conversation to Anthropic; the reply as a MessagePayload."""
+        item = self._item()
         if self.output_mode == "atomic":
             url, headers, body = self._request(messages, stream=False)
             return MessagePayload(
                 role="assistant",
                 message_coroutine=self._atomic_response(url, headers, body),
                 mode="atomic",
+                model_name=item,
             )
         if self.output_mode == "stream":
             url, headers, body = self._request(messages, stream=True)
@@ -361,5 +443,6 @@ class AnthropicChatModel(HttpChatModel):
                 role="assistant",
                 message_coroutine=self._stream_events(url, headers, body),
                 mode="stream",
+                model_name=item,
             )
         raise ValueError(f"Invalid output mode: {self.output_mode}")

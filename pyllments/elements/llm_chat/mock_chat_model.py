@@ -7,6 +7,7 @@ import param
 from pyllments.base.model_base import Model
 from pyllments.payloads.message import MessagePayload
 from pyllments.payloads.message.chat_completions import to_chat_completions
+from pyllments.payloads.message.usage import Usage, normalize_usage
 
 
 class MockChatModel(Model):
@@ -101,19 +102,26 @@ class MockChatModel(Model):
             "function": {"name": call["name"], "arguments": arguments},
         }
 
-    def _next_reply(self, messages: list[MessagePayload]) -> tuple[str, list[dict[str, Any]]]:
-        """The next scripted reply as (content, wire tool calls)."""
+    def _item(self) -> str:
+        return self.model_name if "/" in self.model_name else f"mock/{self.model_name}"
+
+    def _next_reply(
+        self, messages: list[MessagePayload]
+    ) -> tuple[str, list[dict[str, Any]], Usage | None]:
+        """The next scripted reply as (content, wire tool calls, optional Usage)."""
         if self.script and self._script_position < len(self.script):
             step = self.script[self._script_position]
             self._script_position += 1
             if isinstance(step, str):
-                return step, []
+                return step, [], None
             calls = [self._wire_tool_call(call) for call in step.get("tool_calls") or []]
-            return step.get("content") or "", calls
+            raw_usage = step.get("usage")
+            usage = normalize_usage(raw_usage, item=self._item()) if raw_usage is not None else None
+            return step.get("content") or "", calls, usage
         forced = self._forced_write_card(messages)
         if forced is not None:
-            return "", [forced]
-        return f"Mock: {self._last_user_text(messages)}", []
+            return "", [forced], None
+        return f"Mock: {self._last_user_text(messages)}", [], None
 
     @staticmethod
     def _text_chunks(text: str):
@@ -166,7 +174,8 @@ class MockChatModel(Model):
             if self.output_mode == "atomic":
                 return MessagePayload(role="assistant", message_coroutine=_fail(), mode="atomic")
             return MessagePayload(role="assistant", message_coroutine=_failing_stream(), mode="stream")
-        text, tool_calls = self._next_reply(messages)
+        text, tool_calls, usage = self._next_reply(messages)
+        item = self._item()
 
         if self.output_mode == "atomic":
             return MessagePayload(
@@ -174,12 +183,16 @@ class MockChatModel(Model):
                 content=text,
                 mode="atomic",
                 tool_calls=tool_calls,
+                usage=usage,
+                model_name=item,
             )
         if self.output_mode == "stream":
             chunks = [
                 *self._text_chunks(text),
                 *(self._tool_call_chunk(i, call) for i, call in enumerate(tool_calls)),
             ]
+            if usage is not None:
+                chunks.append(SimpleNamespace(choices=[], usage=usage))
 
             async def _stream():
                 for chunk in chunks:
@@ -189,5 +202,6 @@ class MockChatModel(Model):
                 role="assistant",
                 message_coroutine=_stream(),
                 mode="stream",
+                model_name=item,
             )
         raise ValueError(f"Invalid output mode: {self.output_mode}")

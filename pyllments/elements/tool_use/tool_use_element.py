@@ -44,6 +44,12 @@ class ToolUseElement(Element):
     """
 
     _tools_schema = param.Parameter(default=None, doc="Pydantic tool array schema, built on first use")
+    tool_timeout = param.Number(
+        default=30.0,
+        allow_None=True,
+        bounds=(0, None),
+        doc="Per-call timeout in seconds (overridable via record['metadata']['timeout']); None disables.",
+    )
 
     def __init__(
         self,
@@ -216,12 +222,30 @@ class ToolUseElement(Element):
             placeholder = _ActiveInvocation(id(payload), index, context, task=None)  # type: ignore[arg-type]
             self._active_invocations[key] = placeholder
 
+            call_timeout = record.get("metadata", {}).get("timeout", self.tool_timeout)
+
             async def run_call(
                 rec: dict[str, Any] = record,
                 ctx: ToolInvocationContext = context,
+                timeout: float | None = call_timeout,
             ):
                 try:
-                    return await self.model.execute_tool_use(rec, context=ctx)
+                    coro = self.model.execute_tool_use(rec, context=ctx)
+                    if timeout is not None:
+                        return await asyncio.wait_for(coro, timeout=float(timeout))
+                    return await coro
+                except asyncio.TimeoutError:
+                    ctx.abort_signal.cancel()
+                    tool_label = rec.get("model_tool_name") or rec.get("tool_name") or "tool"
+                    return {
+                        "timed_out": True,
+                        "error": {
+                            "type": "ToolTimeoutError",
+                            "message": f"Tool '{tool_label}' timed out after {timeout}s",
+                            "retryable": True,
+                            "details": {"timeout": timeout},
+                        },
+                    }
                 except ToolCancelled:
                     return {"cancelled": True}
                 except asyncio.CancelledError:
@@ -237,7 +261,8 @@ class ToolUseElement(Element):
         outcomes = await asyncio.gather(*(task for _, _, task in tasks_info), return_exceptions=True)
         for (index, context, task), outcome in zip(tasks_info, outcomes):
             self._active_invocations.pop((id(payload), index), None)
-            orphaned = context.abort_signal.is_cancelled()
+            timed_out = isinstance(outcome, dict) and bool(outcome.get("timed_out"))
+            orphaned = False if timed_out else context.abort_signal.is_cancelled()
 
             if isinstance(outcome, asyncio.CancelledError) or (
                 isinstance(outcome, dict) and outcome.get("cancelled")

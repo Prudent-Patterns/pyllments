@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from pyllments.payloads.message.usage import TurnUsage, Usage
+
 
 MessageStreamEventType = Literal[
     "token",
@@ -28,3 +30,6 @@ class MessageStreamEvent:
     tool_results: list[dict] | None = None
     raw: Any | None = None
     error: str | None = None
+    usage: Usage | None = None
+    turn_usage: TurnUsage | None = None
+    round_index: int | None = None

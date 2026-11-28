@@ -187,9 +187,14 @@ async def test_a_closing_chunk_without_choices_sets_usage_and_provider_record():
     await model.stream()
 
     assert model.content == "Hi"
-    assert model.usage == {
-        "input_tokens": 120, "cached_input_tokens": 100, "cache_write_tokens": 0, "output_tokens": 4,
-    }
+    assert model.usage is not None
+    assert model.usage.input_tokens == 120
+    assert model.usage.uncached_input_tokens == 20
+    assert model.usage.cached_input_tokens == 100
+    assert model.usage.cache_write_tokens == 0
+    assert model.usage.output_tokens == 4
+    assert model.tokens == 4
+    assert model.tokens_source == "reported"
     assert model.reasoning == {"provider": "anthropic", "content": [{"type": "thinking"}]}
 
 
