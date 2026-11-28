@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 from typing import TYPE_CHECKING, AsyncIterator
 
 from pyllments.payloads.message.stream_events import MessageStreamEvent
@@ -77,10 +78,11 @@ class TurnHandle:
                     usage=model.usage,
                 )
             return
-        async for event in model.aiter_events():
-            if event.type == 'done':
-                return
-            yield event
+        async with contextlib.aclosing(model.aiter_events()) as events:
+            async for event in events:
+                if event.type == 'done':
+                    return
+                yield event
 
     async def stream(self) -> AsyncIterator[MessageStreamEvent]:
         """
@@ -91,8 +93,11 @@ class TurnHandle:
         carries that round's ``usage``; every terminal event carries both the final
         round's ``usage`` and the whole turn's ``turn_usage``.
         """
+        from pyllments.elements.llm_chat.http_chat_model import ContextTooLongError
+
         model = self._gateway_model
         round_index = 0
+        retried_context_cut = False
         while True:
             if model.is_turn_cancelled(self.turn_id):
                 yield self._terminal_event(round_index=round_index)
@@ -103,54 +108,96 @@ class TurnHandle:
                 return
 
             called_tools: list[dict] | None = None
+            yielded_output = False
+            retry_round0 = False
             try:
-                async for event in self._round_events(assistant):
-                    if model.is_turn_cancelled(self.turn_id):
-                        assistant.model.cancel()
-                        yield self._terminal_event(round_index=round_index)
-                        return
-                    if event.type == 'tool_calls_complete' and event.tool_calls:
-                        called_tools = event.tool_calls
-                        await self._gateway.emit_tool_event(self.turn_id, event.tool_calls)
-                        yield MessageStreamEvent(
-                            type='tool_calls_complete',
-                            tool_calls=event.tool_calls,
-                            usage=event.usage or assistant.model.usage,
-                            round_index=round_index,
-                        )
-                        continue
-                    if event.type == 'error':
-                        # The provider failed mid-reply: the turn ends here, as data.
-                        model.fail_turn(self.turn_id, str(event.error or 'provider_error'))
-                        yield MessageStreamEvent(
-                            type='error',
-                            error=event.error,
-                            raw=event.raw,
-                            usage=event.usage or assistant.model.usage,
-                            turn_usage=self._turn_usage(),
-                            round_index=round_index,
-                        )
-                        return
-                    if event.type == 'cancelled':
-                        yield MessageStreamEvent(
-                            type='cancelled',
-                            usage=event.usage or assistant.model.usage,
-                            turn_usage=self._turn_usage(),
-                            round_index=round_index,
-                        )
-                        return
-                    yield event
+                async with contextlib.aclosing(self._round_events(assistant)) as round_stream:
+                    async for event in round_stream:
+                        if model.is_turn_cancelled(self.turn_id):
+                            assistant.model.cancel()
+                            yield self._terminal_event(round_index=round_index)
+                            return
+                        if event.type == 'token' and event.content_delta:
+                            yielded_output = True
+                        if event.type == 'tool_calls_complete' and event.tool_calls:
+                            yielded_output = True
+                            called_tools = event.tool_calls
+                            await self._gateway.emit_tool_event(self.turn_id, event.tool_calls)
+                            yield MessageStreamEvent(
+                                type='tool_calls_complete',
+                                tool_calls=event.tool_calls,
+                                usage=event.usage or assistant.model.usage,
+                                round_index=round_index,
+                            )
+                            continue
+                        if event.type == 'error':
+                            if (
+                                round_index == 0
+                                and not yielded_output
+                                and not retried_context_cut
+                                and isinstance(event.raw, ContextTooLongError)
+                            ):
+                                retried_context_cut = True
+                                if await self._gateway.retry_round0_after_context_too_long(self.turn_id):
+                                    retry_round0 = True
+                                    break
+                            # The provider failed mid-reply: the turn ends here, as data.
+                            model.fail_turn(self.turn_id, str(event.error or 'provider_error'))
+                            yield MessageStreamEvent(
+                                type='error',
+                                error=event.error,
+                                raw=event.raw,
+                                usage=event.usage or assistant.model.usage,
+                                turn_usage=self._turn_usage(),
+                                round_index=round_index,
+                            )
+                            return
+                        if event.type == 'cancelled':
+                            yield MessageStreamEvent(
+                                type='cancelled',
+                                usage=event.usage or assistant.model.usage,
+                                turn_usage=self._turn_usage(),
+                                round_index=round_index,
+                            )
+                            return
+                        yield event
+            except ContextTooLongError as exc:
+                if (
+                    round_index == 0
+                    and not yielded_output
+                    and not retried_context_cut
+                ):
+                    retried_context_cut = True
+                    if await self._gateway.retry_round0_after_context_too_long(self.turn_id):
+                        retry_round0 = True
+                if not retry_round0:
+                    if not model.is_turn_cancelled(self.turn_id):
+                        model.fail_turn(self.turn_id, str(exc))
+                    yield MessageStreamEvent(
+                        type='error',
+                        error=str(exc),
+                        raw=exc,
+                        usage=assistant.model.usage,
+                        turn_usage=self._turn_usage(),
+                        round_index=round_index,
+                    )
+                    return
             except Exception as exc:
                 if not model.is_turn_cancelled(self.turn_id):
                     model.fail_turn(self.turn_id, str(exc))
                 yield MessageStreamEvent(
                     type='error',
                     error=str(exc),
+                    raw=exc,
                     usage=assistant.model.usage,
                     turn_usage=self._turn_usage(),
                     round_index=round_index,
                 )
                 return
+
+            if retry_round0:
+                continue
+
             if assistant.model.tool_calls and called_tools is None:
                 # A reply read before (e.g. final_message after stream) reports its
                 # calls only on done; the round still continues.

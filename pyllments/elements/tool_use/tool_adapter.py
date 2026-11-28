@@ -1,10 +1,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Protocol, TYPE_CHECKING
+from typing import Any, Callable, Protocol, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from pyllments.elements.tool_use.tool_invocation_context import ToolInvocationContext
+
+
+@dataclass(frozen=True)
+class Bills:
+    """What a billable tool charges per call: item, class, and unit quantity."""
+
+    item: str
+    cls: str
+    quantity: int | Callable[[Any], int] = 1
 
 
 @dataclass
@@ -18,6 +27,10 @@ class ToolSpec:
     description: str
     parameters_schema: dict[str, Any]
     permission_required: bool = False
+    parallel_safe: bool = True
+    cuttable: bool = True
+    bills: Any | None = None
+    timeout: float | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
 

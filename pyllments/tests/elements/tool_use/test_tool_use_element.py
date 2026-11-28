@@ -29,12 +29,14 @@ async def test_function_tools_schema():
 
 
 @pytest.mark.asyncio
-async def test_tool_use_payload_is_bound_on_creation():
+async def test_tool_use_payload_names_executor_and_flows_over_ports():
     element = ToolUseElement(name="main_tools", functions=[add])
     tool_use_pipe = PipeElement(name="tool_use_pipe")
+    result_pipe = PipeElement(name="result_pipe")
     request_pipe = PipeElement(name="request_pipe")
 
     element.ports.tool_use_output > tool_use_pipe.ports.pipe_input
+    element.ports.tool_result_output > result_pipe.ports.pipe_input
     request_pipe.ports.pipe_output > element.ports.tool_request_structured_input
 
     await element.model.await_ready()
@@ -45,8 +47,15 @@ async def test_tool_use_payload_is_bound_on_creation():
 
     assert len(tool_use_pipe.received_payloads) == 1
     payload = tool_use_pipe.received_payloads[0]
-    assert payload.is_bound
     assert payload.model.executor_element_name == "main_tools"
+
+    # Routing the approved payload back through approved_tool_use_input executes and seals it.
+    approve_pipe = PipeElement(name="approve_pipe")
+    approve_pipe.ports.pipe_output > element.ports.approved_tool_use_input
+    await approve_pipe.async_send_payload(payload)
+    assert len(result_pipe.received_payloads) == 1
+    assert result_pipe.received_payloads[0].sealed is True
+    assert "3" in result_pipe.received_payloads[0].model.content
 
 
 @pytest.mark.asyncio
@@ -79,7 +88,6 @@ async def test_execute_tool_use_payload_selected_records():
         model_tool_name="functions_add",
         parameters={"a": 2, "b": 3},
     )
-    payload.bind_executor(element)
 
     executed = await element.execute_tool_use_payload(payload, tool_call_indices=[index])
     assert executed.model.tool_calls[index]["status"] == "succeeded"

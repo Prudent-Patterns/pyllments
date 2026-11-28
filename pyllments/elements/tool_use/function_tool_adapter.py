@@ -25,6 +25,30 @@ def result_text(result: Any) -> str:
     return str(result)
 
 
+def tool_spec(
+    *,
+    parallel_safe: bool = True,
+    cuttable: bool = True,
+    bills: Any | None = None,
+    timeout: float | None = None,
+    permission_required: bool = False,
+) -> Callable[[Callable], Callable]:
+    """Attach execution traits to a plain function tool without altering its signature."""
+
+    def _decorate(func: Callable) -> Callable:
+        setattr(func, "parallel_safe", bool(parallel_safe))
+        setattr(func, "cuttable", bool(cuttable))
+        if bills is not None:
+            setattr(func, "bills", bills)
+        if timeout is not None:
+            setattr(func, "timeout", float(timeout))
+        if permission_required:
+            setattr(func, "permission_required", True)
+        return func
+
+    return _decorate
+
+
 class FunctionToolAdapter:
     """
     Local Python function tool adapter with schema extraction and validation.
@@ -86,7 +110,14 @@ class FunctionToolAdapter:
                 model_tool_name=model_tool_name,
                 description=(func.__doc__ or "").strip(),
                 parameters_schema=schema,
-                permission_required=fname in self._tools_requiring_permission,
+                permission_required=(
+                    fname in self._tools_requiring_permission
+                    or bool(getattr(func, "permission_required", False))
+                ),
+                parallel_safe=bool(getattr(func, "parallel_safe", True)),
+                cuttable=bool(getattr(func, "cuttable", True)),
+                bills=getattr(func, "bills", None),
+                timeout=getattr(func, "timeout", None),
             )
         self._setup_complete = True
 

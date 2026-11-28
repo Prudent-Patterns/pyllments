@@ -38,7 +38,14 @@ def message2message(payload, role=None):
     """
     if role is not None:
         # Create a copy with the new role to avoid mutating the original
-        return MessagePayload(content=payload.model.content, role=role, mode=payload.model.mode, timestamp=payload.model.timestamp)
+        return MessagePayload(
+            content=payload.model.content,
+            role=role,
+            mode=payload.model.mode,
+            timestamp=payload.model.timestamp,
+            lifetime=payload.model.lifetime,
+            request_options=dict(payload.model.request_options) if payload.model.request_options else None,
+        )
     return payload
 
 def message_list2message(payload, role=None):
@@ -51,7 +58,14 @@ def message_list2message(payload, role=None):
     if role is not None:
         # Create copies with the new role to avoid mutating the originals
         return [
-            MessagePayload(content=msg.model.content, role=role, mode=msg.model.mode, timestamp=msg.model.timestamp)
+            MessagePayload(
+                content=msg.model.content,
+                role=role,
+                mode=msg.model.mode,
+                timestamp=msg.model.timestamp,
+                lifetime=msg.model.lifetime,
+                request_options=dict(msg.model.request_options) if msg.model.request_options else None,
+            )
             for msg in payload
         ]
     return payload

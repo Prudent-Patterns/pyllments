@@ -14,7 +14,6 @@ from pyllments.common.tool_permission import (
 )
 from pyllments.elements.chat_interface import ChatInterfaceModel
 from pyllments.payloads import MessagePayload, ToolUsePayload
-from pyllments.payloads.tool_use import ToolUseExecutorNotBoundError
 from pyllments.runtime.scheduler import schedule_task
 
 if TYPE_CHECKING:
@@ -64,6 +63,7 @@ class ChatInterfaceElement(Element):
         self._message_input_setup()
         self._message_emit_input_setup()
         self._tool_use_input_setup()
+        self._approved_tool_use_output_setup()
         self._tool_result_input_setup()
         self._tool_use_emit_input_setup()
         self._tool_result_output_setup()
@@ -121,6 +121,14 @@ class ChatInterfaceElement(Element):
             name='tool_use_input',
             unpack_payload_callback=unpack,
             payload_type=ToolUsePayload)
+
+    def _approved_tool_use_output_setup(self):
+        async def pack(payload: ToolUsePayload) -> ToolUsePayload:
+            return payload
+
+        self.ports.add_output(
+            name='approved_tool_use_output',
+            pack_payload_callback=pack)
 
     def _tool_result_input_setup(self):
         """Receives externally executed terminal tool payloads."""
@@ -194,9 +202,9 @@ class ChatInterfaceElement(Element):
         """
         Display and route a proposed tool-use payload from the Panel boundary.
 
-        The payload itself remains the execution contract: the chat interface mutates
-        approval state, calls ``execute_approved()``, and emits a single terminal
-        ledger downstream when all tool records are complete.
+        Approved records flow over ``approved_tool_use_output`` to
+        ``ToolUseElement.approved_tool_use_input`` and return via
+        ``tool_result_input``.
         """
         review = build_tool_use_review(payload)
         await self._sync_pending_state(payload, review)
@@ -206,30 +214,35 @@ class ChatInterfaceElement(Element):
         """Display and forward a completed tool payload when it belongs to this branch."""
         self._watch_tool_payload(payload)
         await self.model.add_message(payload)
-        await payload.model.await_ready()
-        await self._emit_tool_result_if_active(payload)
+        await self._sync_pending_state(payload)
+        if payload.model.completed:
+            await self._emit_tool_result_if_active(payload)
 
     async def _execute_approved_and_emit_when_complete(self, payload: ToolUsePayload):
-        """Run approved records through the bound executor and emit once terminal."""
-        payload.model.metadata['execution_owner'] = self.model.current_execution_owner()
+        """Route approved records over ``approved_tool_use_output`` or settle when complete."""
+        if not payload.sealed:
+            payload.model.metadata['execution_owner'] = self.model.current_execution_owner()
+        await self._sync_pending_state(payload)
         if self._has_executable_approved(payload):
-            try:
-                await payload.execute_approved()
-            except ToolUseExecutorNotBoundError as exc:
-                self.logger.warning(str(exc))
-                payload.model.metadata['rebind_error'] = str(exc)
+            out_port = self.ports.output['approved_tool_use_output']
+            if not out_port.input_ports:
                 for index, record in enumerate(payload.model.tool_calls):
                     if record.get('status') in {'approved', 'awaiting_permission', 'running'}:
                         payload.model.attach_error(
                             index,
                             {
-                                'type': 'ToolUseExecutorNotBoundError',
-                                'message': str(exc),
-                                'retryable': True,
+                                'type': 'ToolExecutorNotWiredError',
+                                'message': 'ChatInterfaceElement.approved_tool_use_output is not connected',
+                                'retryable': False,
                                 'details': {},
                             },
                         )
-        await self._sync_pending_state(payload)
+                await self._sync_pending_state(payload)
+                if payload.model.completed:
+                    await self._emit_tool_result_if_active(payload)
+                return
+            await out_port.stage_emit(payload=payload)
+            return
         if payload.model.completed:
             await self._emit_tool_result_if_active(payload)
 
@@ -290,10 +303,11 @@ class ChatInterfaceElement(Element):
     async def _clear_pending_tool_uses(self, *, reason: str):
         """Cancel unresolved permission prompts for a superseded chat branch."""
         for state in self.model.pop_all_pending_tool_uses():
-            state.payload.model.cancel_non_terminal_calls(
-                state.pending_indices,
-                reason=reason,
-            )
+            if not state.payload.sealed:
+                state.payload.model.cancel_non_terminal_calls(
+                    state.pending_indices,
+                    reason=reason,
+                )
             self.model.refresh_payload(state.payload)
 
     async def _prepare_new_user_message(self):
@@ -301,7 +315,10 @@ class ChatInterfaceElement(Element):
         previous_owner, _new_owner = self.model.begin_new_execution_branch()
         await self._clear_pending_tool_uses(reason='Superseded by new user message')
         if previous_owner:
-            await ToolUsePayload.cancel_execution_for_owner(previous_owner)
+            for elem in self.ports.output['approved_tool_use_output'].connected_elements:
+                cancel = getattr(elem, 'cancel_execution_for_owner', None)
+                if cancel is not None:
+                    await cancel(previous_owner)
 
     def _render_chatfeed_item(self, payload: MessagePayload | ToolUsePayload):
         if isinstance(payload, MessagePayload):
@@ -397,9 +414,10 @@ class ChatInterfaceElement(Element):
                     self._upsert_chatfeed_item(new_item)
                     return
                 fake_it = (
-                    new_item.model.role == 'assistant' and 
-                    (new_item.model.mode == 'atomic' or new_item.model.streamed)
-                    )
+                    not new_item.sealed
+                    and new_item.model.role == 'assistant'
+                    and (new_item.model.mode == 'atomic' or new_item.model.streamed)
+                )
                 if fake_it:
                     loaded_content = new_item.model.content
                     new_item.model.content = ''

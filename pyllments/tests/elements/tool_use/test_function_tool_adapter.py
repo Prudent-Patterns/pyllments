@@ -78,7 +78,6 @@ async def main():
     await element.model.await_ready()
     payload = ToolUsePayload(executor_element_name="t")
     i = payload.model.add_tool_call(adapter_name="functions", tool_name="add", model_tool_name="add", parameters={"a": 2, "b": 3})
-    payload.bind_executor(element)
     await element.execute_tool_use_payload(payload, tool_call_indices=[i])
     assert payload.model.tool_calls[i]["result"]["content"][0]["text"] == "5"
     assert "pydantic" not in sys.modules, "pydantic loaded on the tool path"

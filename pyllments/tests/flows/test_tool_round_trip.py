@@ -77,7 +77,8 @@ async def test_second_request_pairs_the_call_with_its_result():
     assert tool_use.model.status == "approved"
 
     # The executor runs the call; the finished payload is a new arrival and fires round 2.
-    await tool_use.execute_approved()
+    await tools.execute_tool_use_payload(tool_use)
+    tool_use.finish()
     await results.async_send_payload(tool_use)
     await llm.ports.output["tool_use_output"].drain()
 

@@ -4,6 +4,8 @@ import warnings
 import param
 
 from pyllments.base.component_base import Component
+from pyllments.base.model_base import SealedPayloadError
+
 
 class Payload(Component):
     css_cache = param.Dict(default={}, instantiate=False, per_instance=False,
@@ -23,6 +25,21 @@ class Payload(Component):
         finished payloads. Payloads with no live state are always finished.
         """
         return True
+
+    @property
+    def sealed(self) -> bool:
+        """Whether this payload has been sealed via :meth:`finish` (G1)."""
+        model = getattr(self, "model", None)
+        return bool(getattr(model, "is_sealed", False)) if model is not None else False
+
+    def finish(self) -> "Payload":
+        """Seal this finished payload so its model can no longer be mutated (G1)."""
+        if not self.finished:
+            raise ValueError(f"Cannot finish an unfinished {type(self).__name__}")
+        model = getattr(self, "model", None)
+        if model is not None and hasattr(model, "seal"):
+            model.seal()
+        return self
 
     @staticmethod
     def _load_css(key, module_path):

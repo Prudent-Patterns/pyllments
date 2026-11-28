@@ -41,6 +41,8 @@ class TurnState:
     tool_results: list = field(default_factory=list)
     replies_emitted: set = field(default_factory=set)
     failed_calls: int = 0
+    force_last_round: bool = False
+    forced_at_round: int | None = None
     facts: dict = field(default_factory=dict)
     cancelled: bool = False
     done: bool = False
@@ -285,7 +287,12 @@ class ChatGatewayModel(Model):
         return None
 
     def claim_reply_emission(
-        self, turn_id: str, round_index: int, *, allow_cancelled: bool = False
+        self,
+        turn_id: str,
+        round_index: int,
+        *,
+        allow_cancelled: bool = False,
+        expected_reply: MessagePayload | None = None,
     ) -> MessagePayload | None:
         """
         The reply to emit as finished for a round, once; None if already claimed.
@@ -299,10 +306,15 @@ class ChatGatewayModel(Model):
             return None
         if state.cancelled and not allow_cancelled:
             return None
+        candidate = state.assistant_messages[round_index]
+        if expected_reply is not None and candidate is not expected_reply:
+            return None
+        if getattr(candidate.model, "_failed", False):
+            return None
         if round_index in state.replies_emitted:
             return None
         state.replies_emitted.add(round_index)
-        return state.assistant_messages[round_index]
+        return candidate
 
     def record_tool_results(self, turn_id: str, payload: ToolUsePayload) -> None:
         """Attach a round's finished tool results to the turn and wake its reader."""
@@ -313,7 +325,28 @@ class ChatGatewayModel(Model):
         state.failed_calls += sum(
             1 for record in payload.model.tool_calls if record.get("status") == "failed"
         )
+        if payload.model.metadata.get("step_limit_reached"):
+            state.force_last_round = True
+            if state.forced_at_round is None:
+                state.forced_at_round = state.rounds
         state.notify()
+
+    def can_reset_round0_for_retry(self, turn_id: str) -> bool:
+        """Whether ``turn_id`` is eligible for a round-0 context-too-long retry."""
+        state = self._turn_states.get(turn_id)
+        return state is not None and not state.cancelled and not state.done and len(state.assistant_messages) == 1
+
+    def reset_round0_for_retry(self, turn_id: str) -> MessagePayload | None:
+        """Clear a failed round-0 reply and return it so the turn can re-issue round 0."""
+        if not self.can_reset_round0_for_retry(turn_id):
+            return None
+        state = self._turn_states[turn_id]
+        dropped = state.assistant_messages.pop(0)
+        state.replies_emitted.discard(0)
+        if turn_id not in self._pending_turn_ids:
+            self._pending_turn_ids.insert(0, turn_id)
+        state.notify()
+        return dropped
 
     def turn_awaits_results(self, turn_id: str | None) -> bool:
         """Has this turn a reply whose tool results have not come back yet?"""
@@ -345,7 +378,11 @@ class ChatGatewayModel(Model):
         state = self._turn_states.get(turn_id)
         if state is None:
             return False
-        return state.rounds >= self.effective_max_tool_rounds() or state.failed_calls >= self.max_tool_failures
+        return (
+            state.force_last_round
+            or state.rounds >= self.effective_max_tool_rounds()
+            or state.failed_calls >= self.max_tool_failures
+        )
 
     def tool_rounds_over_budget(self, turn_id: str) -> str | None:
         """
@@ -360,10 +397,18 @@ class ChatGatewayModel(Model):
         max_rounds = self.effective_max_tool_rounds()
         over_rounds = state.rounds > max_rounds
         over_failures = state.failed_calls >= self.max_tool_failures
-        if not over_rounds and not over_failures:
+        over_forced = state.force_last_round and (
+            state.forced_at_round is not None and state.rounds > state.forced_at_round
+        )
+        if not over_rounds and not over_failures and not over_forced:
             return None
         # One reply past a spent budget is denied with a reason; the next fails the turn.
-        limit = max_rounds if over_rounds else state.rounds - 1
+        limits = []
+        if over_rounds:
+            limits.append(max_rounds)
+        if over_forced and state.forced_at_round is not None:
+            limits.append(state.forced_at_round)
+        limit = min(limits) if limits else state.rounds - 1
         if state.rounds > limit + 1:
             return "fail"
         return "deny"

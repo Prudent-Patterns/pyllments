@@ -68,7 +68,6 @@ async def test_function_tool_observes_cancellation():
         parameters={"value": "x"},
     )
     payload.model.metadata["execution_owner"] = "branch-1"
-    payload.bind_executor(element)
 
     task = asyncio.create_task(element.execute_tool_use_payload(payload))
     await asyncio.sleep(0.03)
@@ -93,7 +92,6 @@ async def test_function_tool_error_flows_normally():
         model_tool_name="functions_boom",
         parameters={"value": "x"},
     )
-    payload.bind_executor(element)
 
     result = await element.execute_tool_use_payload(payload)
     assert result.model.tool_calls[0]["status"] == "failed"
@@ -116,6 +114,8 @@ def _permission_tool_use_payload() -> ToolUsePayload:
 
 def _wire_gateway_tools(gateway, tool_use_el, result_pipe=None):
     tool_use_el.ports.tool_use_output > gateway.ports.input["tool_use_input"]
+    gateway.ports.approved_tool_use_output > tool_use_el.ports.approved_tool_use_input
+    tool_use_el.ports.tool_result_output > gateway.ports.tool_result_input
     if result_pipe is not None:
         gateway.ports.output["tool_result_output"] > result_pipe.ports.pipe_input
 
@@ -199,6 +199,7 @@ async def test_abort_branch_cancels_running_tools():
     await tool_use_el.model.await_ready()
 
     gateway = ChatGatewayElement()
+    _wire_gateway_tools(gateway, tool_use_el)
     owner = gateway.model.current_execution_owner()
 
     payload = ToolUsePayload(executor_element_name="main_tools")
@@ -209,7 +210,6 @@ async def test_abort_branch_cancels_running_tools():
         parameters={"a": 1, "b": 2},
     )
     payload.model.metadata["execution_owner"] = owner
-    payload.bind_executor(tool_use_el)
 
     task = asyncio.create_task(tool_use_el.execute_tool_use_payload(payload))
     await asyncio.wait_for(started.wait(), timeout=2.0)

@@ -50,7 +50,6 @@ def test_sqlite_roundtrip_message_and_tool():
             assert isinstance(payloads[0], MessagePayload)
             assert payloads[0].model.content == "hello"
             assert isinstance(payloads[1], ToolUsePayload)
-            assert not payloads[1].is_bound
             assert payloads[1].model.executor_element_name == "main_tools"
 
         asyncio.run(_run())

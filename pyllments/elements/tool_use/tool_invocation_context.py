@@ -4,6 +4,8 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Literal
 
+from pyllments.payloads.message.usage import UsageLine
+
 InterruptPolicy = Literal["cancel", "drain", "detach"]
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
 
@@ -47,7 +49,9 @@ class ToolInvocationContext:
     execution_owner: str
     abort_signal: AbortSignal = field(default_factory=AbortSignal)
     interrupt_policy: InterruptPolicy = "drain"
+    deadline: float | None = None
     _progress_callback: ProgressCallback | None = field(default=None, repr=False)
+    _billed_lines: list[UsageLine] = field(default_factory=list, repr=False)
 
     def is_active(self) -> bool:
         """Return whether cancellation has not been requested."""
@@ -57,6 +61,23 @@ class ToolInvocationContext:
         """Raise :class:`ToolCancelled` when cancellation was requested."""
         if self.abort_signal.is_cancelled():
             raise ToolCancelled("Tool invocation was cancelled")
+
+    def bill(
+        self,
+        item: str,
+        cls: str,
+        quantity: int,
+        *,
+        source: str = "reported",
+    ) -> UsageLine:
+        """Record a billable usage line produced by this tool call (G3)."""
+        line = UsageLine(item=str(item), cls=str(cls), quantity=int(quantity), source=source)
+        self._billed_lines.append(line)
+        return line
+
+    def billed_lines(self) -> list[UsageLine]:
+        """Return all usage lines billed via :meth:`bill` during this invocation."""
+        return list(self._billed_lines)
 
     async def report_progress(self, event: dict[str, Any]) -> None:
         """Emit a progress event for application/UI observers."""

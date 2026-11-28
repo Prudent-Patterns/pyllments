@@ -43,7 +43,6 @@ def _wire_graph(
         tokenizer_model="gpt-4o",
     )
     gateway = ChatGatewayElement(max_tool_rounds=max_tool_rounds)
-    gateway.ports.request_options_output > llm.ports.request_options_input
     gateway.ports.message_output > history.ports.payload_emit_input
     gateway.ports.tool_result_output > history.ports.payload_emit_input
     llm.ports.message_output > gateway.ports.assistant_message_input
@@ -61,6 +60,8 @@ def _wire_graph(
     tools.ports.tools_output > llm.ports.tools_input
     llm.ports.tool_use_output > tools.ports.tool_use_input
     tools.ports.tool_use_output > gateway.ports.tool_use_input
+    gateway.ports.approved_tool_use_output > tools.ports.approved_tool_use_input
+    tools.ports.tool_result_output > gateway.ports.tool_result_input
     return gateway, llm, tools, history
 
 

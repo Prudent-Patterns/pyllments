@@ -48,6 +48,8 @@ def _build_chat_flow(
         tool_el = ToolUseElement(functions=tools, prefix_names=False)
         llm.ports.tool_use_output > tool_el.ports.tool_use_input
         tool_el.ports.tool_use_output > gateway.ports.tool_use_input
+        gateway.ports.approved_tool_use_output > tool_el.ports.approved_tool_use_input
+        tool_el.ports.tool_result_output > gateway.ports.tool_result_input
         gateway.ports.tool_result_output > history.ports.payload_input
         tool_el.ports.tools_output > llm.ports.tools_input
         elements.append(tool_el)
@@ -55,7 +57,6 @@ def _build_chat_flow(
     gateway.ports.message_output > history.ports.payload_input
     gateway.ports.assistant_message_output > history.ports.payload_input
     gateway.ports.turn_notice_output > history.ports.payload_emit_input
-    gateway.ports.request_options_output > llm.ports.request_options_input
 
     context = ContextBuilderElement(
         input_map={

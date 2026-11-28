@@ -174,7 +174,13 @@ def payload_token_count(payload: Any, tokenizer_model: str = "gpt-4o") -> int:
     if isinstance(stored, int) and stored > 0:
         return stored
     estimated = _estimate_payload_tokens(payload, tokenizer_model)
-    if model is not None and hasattr(model, "tokens") and stored is None and estimated >= 0:
+    if (
+        model is not None
+        and not getattr(model, "is_sealed", False)
+        and hasattr(model, "tokens")
+        and stored is None
+        and estimated >= 0
+    ):
         if getattr(payload, "finished", True):
             model.tokens = estimated
             if hasattr(model, "tokens_source") and model.tokens_source is None:

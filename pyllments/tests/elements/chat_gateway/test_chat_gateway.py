@@ -241,6 +241,8 @@ def tool_stack():
 def _wire_gateway_tools(gateway, tool_use_el, result_pipe=None):
     """Wire gateway policy/execution ports for ToolUseElement integration tests."""
     tool_use_el.ports.tool_use_output > gateway.ports.input["tool_use_input"]
+    gateway.ports.approved_tool_use_output > tool_use_el.ports.approved_tool_use_input
+    tool_use_el.ports.tool_result_output > gateway.ports.tool_result_input
     if result_pipe is not None:
         gateway.ports.output["tool_result_output"] > result_pipe.ports.pipe_input
 
