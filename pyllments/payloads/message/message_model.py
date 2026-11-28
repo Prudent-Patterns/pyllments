@@ -156,6 +156,7 @@ class MessageModel(Model):
         self._stream_task = None
         self._active_stream_source = None
         self._stream_lock = None
+        self._cancel_event: asyncio.Event | None = None
         self._usage_item: str | None = self.model_name
         self._request_input_tokens: int | None = None
         self._stream_received: bool = False
@@ -353,40 +354,96 @@ class MessageModel(Model):
                 self.tool_calls = []
 
             buffer = ''
+            cancel_event = asyncio.Event()
+            self._cancel_event = cancel_event
             try:
                 stream_source = await self._resolve_stream_source()
-                async for chunk in stream_source:
-                    if self.cancelled:
-                        buffer = self._flush_content_buffer(buffer)
-                        self._finalize_partial_usage()
-                        self._set_finished_tokens()
-                        yield MessageStreamEvent(type='cancelled', usage=self.usage)
-                        break
-
-                    self._take_reply_extras(chunk)
-                    choices = getattr(chunk, 'choices', None)
-                    if not choices:
-                        # A closing or message_start chunk may carry only usage or the provider record.
-                        continue
-                    self._stream_received = True
-                    delta = choices[0].delta
-                    if delta.content:
-                        buffer += delta.content
-                        yield MessageStreamEvent(
-                            type='token',
-                            content_delta=delta.content,
-                            raw=chunk,
-                        )
-                        if self.aggregate_stream and (len(buffer) >= 10 or '\n' in buffer):
+                stream_iter = aiter(stream_source)
+                cancel_waiter = asyncio.create_task(cancel_event.wait())
+                next_task: asyncio.Task[Any] | None = None
+                try:
+                    while True:
+                        if self.cancelled:
                             buffer = self._flush_content_buffer(buffer)
+                            self._finalize_partial_usage()
+                            self._set_finished_tokens()
+                            yield MessageStreamEvent(type='cancelled', usage=self.usage)
+                            break
 
-                    for tc_delta in delta.tool_calls or []:
-                        tool_delta = self._apply_tool_call_delta(tc_delta)
-                        yield MessageStreamEvent(
-                            type='tool_call_delta',
-                            tool_call_delta=tool_delta,
-                            raw=chunk,
+                        next_task = asyncio.create_task(anext(stream_iter))
+                        done, _ = await asyncio.wait(
+                            (next_task, cancel_waiter),
+                            return_when=asyncio.FIRST_COMPLETED,
                         )
+                        if cancel_waiter in done or self.cancelled:
+                            if not next_task.done():
+                                next_task.cancel()
+                                try:
+                                    await next_task
+                                except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                                    pass
+                            elif not next_task.cancelled():
+                                try:
+                                    next_task.exception()
+                                except Exception:
+                                    pass
+                            next_task = None
+                            buffer = self._flush_content_buffer(buffer)
+                            self._finalize_partial_usage()
+                            self._set_finished_tokens()
+                            yield MessageStreamEvent(type='cancelled', usage=self.usage)
+                            break
+
+                        try:
+                            chunk = next_task.result()
+                        except StopAsyncIteration:
+                            next_task = None
+                            break
+                        next_task = None
+
+                        self._take_reply_extras(chunk)
+                        choices = getattr(chunk, 'choices', None)
+                        if not choices:
+                            # A closing or message_start chunk may carry only usage or the provider record.
+                            continue
+                        self._stream_received = True
+                        delta = choices[0].delta
+                        if delta.content:
+                            buffer += delta.content
+                            yield MessageStreamEvent(
+                                type='token',
+                                content_delta=delta.content,
+                                raw=chunk,
+                            )
+                            if self.aggregate_stream and (len(buffer) >= 10 or '\n' in buffer):
+                                buffer = self._flush_content_buffer(buffer)
+
+                        for tc_delta in delta.tool_calls or []:
+                            tool_delta = self._apply_tool_call_delta(tc_delta)
+                            yield MessageStreamEvent(
+                                type='tool_call_delta',
+                                tool_call_delta=tool_delta,
+                                raw=chunk,
+                            )
+                finally:
+                    if next_task is not None:
+                        if not next_task.done():
+                            next_task.cancel()
+                            try:
+                                await next_task
+                            except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                                pass
+                        elif not next_task.cancelled():
+                            try:
+                                next_task.exception()
+                            except Exception:
+                                pass
+                    if not cancel_waiter.done():
+                        cancel_waiter.cancel()
+                        try:
+                            await cancel_waiter
+                        except asyncio.CancelledError:
+                            pass
 
                 if not self.cancelled:
                     buffer = self._flush_content_buffer(buffer)
@@ -426,6 +483,15 @@ class MessageModel(Model):
                 yield MessageStreamEvent(type='error', error=str(exc), raw=exc, usage=self.usage)
                 raise
             finally:
+                if not self.streamed and (
+                    self._stream_received
+                    or self.usage is not None
+                    or self._request_input_tokens
+                ):
+                    buffer = self._flush_content_buffer(buffer)
+                    self._finalize_partial_usage()
+                    self._set_finished_tokens()
+                    self.ready = True
                 await self._close_stream_source()
                 if (streamed_watchers := self.param.watchers.get('streamed')) is not None:
                     for watcher in streamed_watchers['value']:
@@ -461,6 +527,9 @@ class MessageModel(Model):
             return
         self.cancelled = True
         self.ready = True
+
+        if self._cancel_event is not None:
+            self._cancel_event.set()
 
         if self._stream_task is not None and not self._stream_task.done():
             self._stream_task.cancel()

@@ -222,7 +222,13 @@ class ToolUseElement(Element):
             placeholder = _ActiveInvocation(id(payload), index, context, task=None)  # type: ignore[arg-type]
             self._active_invocations[key] = placeholder
 
-            call_timeout = record.get("metadata", {}).get("timeout", self.tool_timeout)
+            active_run = self.active_run
+            default_timeout = (
+                active_run.shape.tool_timeout
+                if (active_run is not None and active_run.shape.tool_timeout is not None)
+                else self.tool_timeout
+            )
+            call_timeout = record.get("metadata", {}).get("timeout", default_timeout)
 
             async def run_call(
                 rec: dict[str, Any] = record,

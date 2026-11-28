@@ -159,6 +159,15 @@ class ChatGatewayModel(Model):
         self._pending_turn_ids: list[str] = []
         self._turn_states: dict[str, TurnState] = {}
         self._pending_tool_uses: list[PendingToolUseState] = []
+        self._max_tool_rounds_getter = None
+
+    def effective_max_tool_rounds(self) -> int:
+        """Return the active run shape's ``tool_rounds`` if set, else ``self.max_tool_rounds``."""
+        if self._max_tool_rounds_getter is not None:
+            override = self._max_tool_rounds_getter()
+            if override is not None:
+                return int(override)
+        return int(self.max_tool_rounds)
 
     def begin_new_execution_branch(self) -> tuple[str | None, str]:
         """
@@ -316,10 +325,11 @@ class ChatGatewayModel(Model):
         state = self._turn_states.get(turn_id)
         if state is None:
             return {}
+        max_rounds = self.effective_max_tool_rounds()
         return {
             **state.facts,
             "round": state.rounds + 1,
-            "max_rounds": self.max_tool_rounds,
+            "max_rounds": max_rounds,
             "failures": state.failed_calls,
             "max_failures": self.max_tool_failures,
             "tools_allowed": not self.next_round_is_last(turn_id),
@@ -335,7 +345,7 @@ class ChatGatewayModel(Model):
         state = self._turn_states.get(turn_id)
         if state is None:
             return False
-        return state.rounds >= self.max_tool_rounds or state.failed_calls >= self.max_tool_failures
+        return state.rounds >= self.effective_max_tool_rounds() or state.failed_calls >= self.max_tool_failures
 
     def tool_rounds_over_budget(self, turn_id: str) -> str | None:
         """
@@ -347,12 +357,13 @@ class ChatGatewayModel(Model):
         state = self._turn_states.get(turn_id)
         if state is None:
             return None
-        over_rounds = state.rounds > self.max_tool_rounds
+        max_rounds = self.effective_max_tool_rounds()
+        over_rounds = state.rounds > max_rounds
         over_failures = state.failed_calls >= self.max_tool_failures
         if not over_rounds and not over_failures:
             return None
         # One reply past a spent budget is denied with a reason; the next fails the turn.
-        limit = self.max_tool_rounds if over_rounds else state.rounds - 1
+        limit = max_rounds if over_rounds else state.rounds - 1
         if state.rounds > limit + 1:
             return "fail"
         return "deny"

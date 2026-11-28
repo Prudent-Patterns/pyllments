@@ -7,6 +7,7 @@ from pyllments.common.local_env import load_local_env
 
 from pyllments.elements.llm_chat.http_chat_model import (
     HttpChatModel,
+    _UNSET,
     is_transient as _is_transient,  # noqa: F401  (kept importable here for callers)
     wrap_json as _wrap_json,
 )
@@ -405,15 +406,24 @@ class CloudflareAIGatewayChatModel(HttpChatModel):
                 }
             )
 
-    async def _atomic_response(self, body: dict[str, Any]):
+    async def _atomic_response(self, body: dict[str, Any], *, first_byte_timeout=_UNSET):
         url, headers = self._build_request_target()
-        payload = await self._http_post(url, headers, body, stream=False)
+        with self._scoped_timeouts(first_byte_timeout=first_byte_timeout):
+            payload = await self._http_post(url, headers, body, stream=False)
         return _wrap_json(self._unwrap_completion(payload))
 
-    async def _stream_events(self, body: dict[str, Any]):
+    async def _stream_events(
+        self, body: dict[str, Any], *, first_byte_timeout=_UNSET, stream_idle_timeout=_UNSET
+    ):
         url, headers = self._build_request_target()
-        chunks = await self._http_post(url, headers, body, stream=True)
-        async for payload in chunks:
+        with self._scoped_timeouts(
+            first_byte_timeout=first_byte_timeout,
+            stream_idle_timeout=stream_idle_timeout,
+        ):
+            chunks = await self._http_post(url, headers, body, stream=True)
+        async for payload in self._iter_with_idle_timeout(
+            chunks, stream_idle_timeout=stream_idle_timeout
+        ):
             chunk = self._unwrap_completion(payload) if payload.get("success") is False or "result" in payload else payload
             if not isinstance(chunk, dict) or not chunk.get("choices"):
                 continue
@@ -440,11 +450,14 @@ class CloudflareAIGatewayChatModel(HttpChatModel):
                     mode="stream",
                 )
             raise ValueError(f"Invalid output mode: {self.output_mode}")
+        fb = self.first_byte_timeout
+        idle = self.stream_idle_timeout
         if self.output_mode == "atomic":
             return MessagePayload(
                 role="assistant",
                 message_coroutine=self._atomic_response(
-                    self._build_request_body(messages, stream=False)
+                    self._build_request_body(messages, stream=False),
+                    first_byte_timeout=fb,
                 ),
                 mode="atomic",
             )
@@ -452,7 +465,9 @@ class CloudflareAIGatewayChatModel(HttpChatModel):
             return MessagePayload(
                 role="assistant",
                 message_coroutine=self._stream_events(
-                    self._build_request_body(messages, stream=True)
+                    self._build_request_body(messages, stream=True),
+                    first_byte_timeout=fb,
+                    stream_idle_timeout=idle,
                 ),
                 mode="stream",
             )
