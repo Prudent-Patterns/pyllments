@@ -65,6 +65,8 @@ async def test_no_permission_tool_use_executes_directly_from_payload():
 
     request_pipe.ports.pipe_output > tool_use_el.ports.tool_request_structured_input
     tool_use_el.ports.tool_use_output > chat_interface.ports.tool_use_input
+    chat_interface.ports.approved_tool_use_output > tool_use_el.ports.approved_tool_use_input
+    tool_use_el.ports.tool_result_output > chat_interface.ports.tool_result_input
     chat_interface.ports.tool_result_output > result_pipe.ports.pipe_input
 
     await tool_use_el.model.await_ready()
@@ -96,6 +98,8 @@ async def test_permission_tool_use_waits_for_approval_then_executes():
 
     request_pipe.ports.pipe_output > tool_use_el.ports.tool_request_structured_input
     tool_use_el.ports.tool_use_output > chat_interface.ports.tool_use_input
+    chat_interface.ports.approved_tool_use_output > tool_use_el.ports.approved_tool_use_input
+    tool_use_el.ports.tool_result_output > chat_interface.ports.tool_result_input
     chat_interface.ports.tool_result_output > result_pipe.ports.pipe_input
 
     await tool_use_el.model.await_ready()
@@ -135,6 +139,8 @@ async def test_permission_tool_use_denial_emits_without_execution():
 
     request_pipe.ports.pipe_output > tool_use_el.ports.tool_request_structured_input
     tool_use_el.ports.tool_use_output > chat_interface.ports.tool_use_input
+    chat_interface.ports.approved_tool_use_output > tool_use_el.ports.approved_tool_use_input
+    tool_use_el.ports.tool_result_output > chat_interface.ports.tool_result_input
     chat_interface.ports.tool_result_output > result_pipe.ports.pipe_input
 
     await tool_use_el.model.await_ready()

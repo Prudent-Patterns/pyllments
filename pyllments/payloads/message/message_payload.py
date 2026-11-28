@@ -42,6 +42,19 @@ class MessagePayload(Payload):
             return bool(model.streamed or model.ready or model.cancelled)
         return model.message_coroutine is None
 
+    def finish(self) -> MessagePayload:
+        """Seal this finished message so its model cannot be mutated further (G1)."""
+        if not self.finished:
+            raise ValueError("Cannot finish an unfinished MessagePayload")
+        model = self.model
+        if not model.is_sealed:
+            if model.tokens is None:
+                model._set_finished_tokens()
+            if not model.ready:
+                model.ready = True
+            model.seal()
+        return self
+
 
     @Component.view
     def create_static_view(

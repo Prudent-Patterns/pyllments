@@ -7,7 +7,7 @@ from typing import Any
 import jinja2
 import param
 
-from pyllments.base.model_base import Model
+from pyllments.base.model_base import Model, SealedPayloadError
 from pyllments.common.token_estimate import estimate_tokens
 
 TERMINAL_STATUSES = frozenset({"succeeded", "failed", "denied", "cancelled", "orphaned_completed"})
@@ -90,6 +90,11 @@ class ToolUseModel(Model):
         objects=[None, "estimated", "reported"],
         doc="Where tokens came from ('estimated' or 'reported').",
     )
+    usage = param.Parameter(
+        default=None,
+        allow_None=True,
+        doc="Optional Usage record for billable tool calls on this payload (G3).",
+    )
 
     strict_params = True
 
@@ -103,6 +108,10 @@ class ToolUseModel(Model):
         self.set_template()
         self._refresh_aggregate_status(preserve_tokens=self.tokens is not None)
 
+    def _require_mutable(self) -> None:
+        if self.is_sealed:
+            raise SealedPayloadError("ToolUseModel is sealed and cannot be modified")
+
     @property
     def content(self) -> str:
         # A proposed or not-yet-finished call has nothing to show a model.
@@ -112,7 +121,10 @@ class ToolUseModel(Model):
         if not any(record.get("status") in visible for record in records):
             return ""
         if not self._content:
-            self._content = self.template.render(tool_calls=self.tool_calls)
+            rendered = self.template.render(tool_calls=self.tool_calls)
+            if not self.is_sealed:
+                self._content = rendered
+            return rendered
         return self._content
 
     def set_template(self):
@@ -133,6 +145,7 @@ class ToolUseModel(Model):
         return estimate_tokens(text) if text else 0
 
     def _touch(self):
+        self._require_mutable()
         self.updated_at = time.time()
         self._content = ""
         self._refresh_aggregate_status(preserve_tokens=False)
@@ -198,6 +211,7 @@ class ToolUseModel(Model):
         tool_call_id: str | None = None,
     ) -> int:
         """Register a tool call that is ready to approve or run, and return its index."""
+        self._require_mutable()
         now = time.time()
         status = "awaiting_permission" if permission_required else "approved"
         permission = self.default_permission(required=permission_required)
@@ -235,6 +249,7 @@ class ToolUseModel(Model):
         fields later. A consumer such as a forced structured tool can read
         ``parameters`` and never execute the call.
         """
+        self._require_mutable()
         now = time.time()
         record = {
             "adapter_name": "",
@@ -259,6 +274,7 @@ class ToolUseModel(Model):
 
     def apply_permission_request(self, indices: list[int] | None = None):
         """Mark permission-gated tool calls as awaiting an application decision."""
+        self._require_mutable()
         for index in self._iter_indices(indices):
             record = self.tool_calls[index]
             if not record.get("permission_required"):
@@ -270,6 +286,7 @@ class ToolUseModel(Model):
 
     def approve(self, indices: list[int] | None = None, *, decided_by: str | None = None):
         """Approve one or all permission-gated tool calls."""
+        self._require_mutable()
         now = time.time()
         for index in self._iter_indices(indices):
             record = self.tool_calls[index]
@@ -290,6 +307,7 @@ class ToolUseModel(Model):
         decided_by: str | None = None,
     ):
         """Deny one or all permission-gated tool calls."""
+        self._require_mutable()
         now = time.time()
         for index in self._iter_indices(indices):
             record = self.tool_calls[index]
@@ -309,6 +327,7 @@ class ToolUseModel(Model):
         return self.tool_calls[index].get("status") == "approved"
 
     def mark_running(self, index: int):
+        self._require_mutable()
         record = self.tool_calls[index]
         record["status"] = "running"
         record["updated_at"] = time.time()
@@ -321,6 +340,7 @@ class ToolUseModel(Model):
         *,
         orphaned: bool = False,
     ):
+        self._require_mutable()
         record = self.tool_calls[index]
         record["result"] = result
         record["error"] = None
@@ -337,6 +357,7 @@ class ToolUseModel(Model):
         *,
         orphaned: bool = False,
     ):
+        self._require_mutable()
         record = self.tool_calls[index]
         record["error"] = error
         record["status"] = "failed"
@@ -347,6 +368,7 @@ class ToolUseModel(Model):
 
     def mark_cancel_requested(self, index: int):
         """Mark a tool call as awaiting cooperative cancellation."""
+        self._require_mutable()
         record = self.tool_calls[index]
         if record.get("status") in TERMINAL_STATUSES:
             return
@@ -356,6 +378,7 @@ class ToolUseModel(Model):
 
     def mark_cancelled(self, index: int, *, reason: str | None = None):
         """Mark a tool call as cancelled with an optional reason."""
+        self._require_mutable()
         record = self.tool_calls[index]
         record["status"] = "cancelled"
         record["error"] = {
@@ -369,6 +392,7 @@ class ToolUseModel(Model):
 
     def cancel_call(self, index: int, *, reason: str | None = None):
         """Cancel one non-terminal tool call."""
+        self._require_mutable()
         if index < 0 or index >= len(self.tool_calls):
             return
         record = self.tool_calls[index]
@@ -386,11 +410,13 @@ class ToolUseModel(Model):
         reason: str | None = None,
     ):
         """Cancel all non-terminal tool calls in the selected subset."""
+        self._require_mutable()
         for index in self._iter_indices(indices):
             self.cancel_call(index, reason=reason)
 
     def recover_stale_running(self):
         """Mark interrupted running calls as failed with retryable=true."""
+        self._require_mutable()
         for record in self.tool_calls:
             if record.get("status") == "running":
                 record["status"] = "failed"

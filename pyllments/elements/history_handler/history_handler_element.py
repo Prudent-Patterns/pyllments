@@ -55,6 +55,7 @@ class HistoryHandlerElement(Element):
         self.context_view = None
         self.model = HistoryHandlerModel(**params)
         self.model._context_limit_getter = self._shape_history_tokens
+        self.model._active_model_getter = self._shape_model
 
         self._payload_input_setup()
         self._payload_emit_input_setup()
@@ -67,6 +68,12 @@ class HistoryHandlerElement(Element):
         run = self.active_run
         if run is not None and run.shape.history_tokens is not None:
             return int(run.shape.history_tokens)
+        return None
+
+    def _shape_model(self) -> str | None:
+        run = self.active_run
+        if run is not None and run.shape.model:
+            return str(run.shape.model)
         return None
 
     async def _ensure_store_ready(self):

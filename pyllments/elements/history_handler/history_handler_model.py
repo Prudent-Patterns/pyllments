@@ -22,6 +22,7 @@ from .history_projection import (
     normalize_projection_tiers,
     payload_token_count,
     project_payload,
+    prompt_size,
     repair_tool_pairs,
     resolve_tier_interval,
 )
@@ -106,6 +107,7 @@ class HistoryHandlerModel(Model):
         self._turn = 0
         self._store_load_task = None
         self._context_limit_getter = None
+        self._active_model_getter = None
         self._managed_by_flow = False
         # Only prefetch when a loop is already running. Workers construct
         # elements from sync code; an orphan task on a new unused loop hangs
@@ -186,6 +188,9 @@ class HistoryHandlerModel(Model):
         raw_tokens = payload_token_count(payload, self.tokenizer_model)
         if raw_tokens == 0 and isinstance(payload, ToolUsePayload):
             return None
+        if getattr(payload, "finished", True) and not getattr(payload, "sealed", False):
+            if hasattr(payload, "finish"):
+                payload.finish()
         ts = float(payload.model.timestamp)
         return HistoryEntry(
             payload=payload,
@@ -193,6 +198,11 @@ class HistoryHandlerModel(Model):
             timestamp=ts,
             entry_id=new_entry_id(),
         )
+
+    def _effective_active_model(self) -> Optional[str]:
+        if self._active_model_getter is not None:
+            return self._active_model_getter()
+        return None
 
     def _effective_context_limit(self) -> int:
         if self._context_limit_getter is not None:
@@ -304,6 +314,12 @@ class HistoryHandlerModel(Model):
         return repair_stats
 
     def _append_to_memory(self, entry: HistoryEntry, persist: bool = True):
+        if (
+            getattr(entry.payload, "finished", True)
+            and not getattr(entry.payload, "sealed", False)
+            and hasattr(entry.payload, "finish")
+        ):
+            entry.payload.finish()
         history_limit = self._effective_history_limit()
         if entry.raw_token_count > history_limit:
             if self.logger:
@@ -458,6 +474,8 @@ class HistoryHandlerModel(Model):
         projected_total = 0
 
         for entry_index, entry in enumerate(self._entries_newest_first()):
+            if entry.seq < self._window_start_seq:
+                break
             distance = cumulative_distance
             remaining = context_limit - projected_total
             projected, projected_tokens = self._project_entry(
@@ -493,24 +511,46 @@ class HistoryHandlerModel(Model):
             cumulative_distance += entry.raw_token_count
         return projected_entries
 
+    def _window_prompt_size(self, projected_newest_first: List[tuple[HistoryEntry, Any, int]]) -> int:
+        """Compute window prompt size using the G7 anchor rule (last real usage + delta since)."""
+        chronological = [proj for _, proj, _ in reversed(projected_newest_first)]
+        size, mode = prompt_size(
+            chronological,
+            model=self._effective_active_model(),
+            tokenizer_model=self.tokenizer_model,
+        )
+        if mode == "anchored":
+            return size
+        return sum(tokens for _, _, tokens in projected_newest_first)
+
     def _select_fixed_start_window(self) -> List[tuple[HistoryEntry, Any]]:
         """Everything from the window's fixed start; a tighter per-run limit slices without mutating it."""
         window = [entry for entry in self.history if entry.seq >= self._window_start_seq]
         projected = self._project_newest_first(window)
         context_limit = self._effective_context_limit()
-        if context_limit < self.context_token_limit and sum(t for _, _, t in projected) > context_limit:
+        current_size = self._window_prompt_size(projected)
+        if context_limit < self.context_token_limit and current_size > context_limit:
+            raw_total = sum(t for _, _, t in projected)
+            scale = (current_size / raw_total) if (current_size > raw_total and raw_total > 0) else 1.0
             kept = 0
-            total = 0
+            total = 0.0
             for _, _, tokens in projected:
-                if kept and total + tokens > context_limit:
+                eff = tokens * scale
+                if kept and total + eff > context_limit:
                     break
                 kept += 1
-                total += tokens
+                total += eff
             start = len(window) - kept
             user_start = next(
                 (i for i in range(start, len(window)) if _is_user_message(window[i].payload)),
                 None,
             )
+            if user_start is None:
+                # Never slice mid-turn onto a tool result or notice whose call was dropped.
+                user_start = next(
+                    (i for i in range(start - 1, -1, -1) if _is_user_message(window[i].payload)),
+                    None,
+                )
             if user_start is not None:
                 start = user_start
             window = window[start:]
@@ -519,7 +559,7 @@ class HistoryHandlerModel(Model):
 
     def _move_window_start(self):
         """
-        At a turn's start, cut a window that has outgrown the base limit.
+        At a turn's start, cut a window that has outgrown the base limit (using G7 anchor).
 
         Per-run ``RunShape.history_tokens`` tighter than ``context_token_limit``
         is applied read-only in ``_select_fixed_start_window`` so it never
@@ -529,17 +569,30 @@ class HistoryHandlerModel(Model):
             return
         window = [entry for entry in self.history if entry.seq >= self._window_start_seq]
         newest_first = self._project_newest_first(window)
-        if sum(tokens for _, _, tokens in newest_first) <= self.context_token_limit:
+        current_size = self._window_prompt_size(newest_first)
+        if current_size <= self.context_token_limit:
             return
 
         target = self.context_token_limit * self.trim_to_fraction
+        raw_total = sum(tokens for _, _, tokens in newest_first)
+        if raw_total == 0:
+            # Anchored overflow with zero raw estimate: advance past at least one turn.
+            next_user = next(
+                (i for i in range(1, len(window)) if _is_user_message(window[i].payload)),
+                None,
+            )
+            if next_user is not None:
+                self._window_start_seq = window[next_user].seq
+            return
+        scale = (current_size / raw_total) if current_size > raw_total else 1.0
         kept = 0
-        total = 0
+        total = 0.0
         for _, _, tokens in newest_first:
-            if kept and total + tokens > target:
+            eff = tokens * scale
+            if kept and total + eff > target:
                 break
             kept += 1
-            total += tokens
+            total += eff
         start = len(window) - kept
         user_start = next(
             (index for index in range(start, len(window)) if _is_user_message(window[index].payload)),
@@ -549,13 +602,44 @@ class HistoryHandlerModel(Model):
             # None after the cut: open on the last one before it, if the window still fits.
             for index in range(start - 1, -1, -1):
                 if _is_user_message(window[index].payload):
-                    tokens_from_there = sum(t for _, _, t in newest_first[: len(window) - index])
+                    tokens_from_there = sum(t * scale for _, _, t in newest_first[: len(window) - index])
                     if tokens_from_there <= self.context_token_limit:
                         user_start = index
                     break
         if user_start is not None:
             start = user_start
         self._window_start_seq = window[start].seq
+
+    def tighten_window(self, fraction: float = 0.5) -> bool:
+        """Advance the window start to roughly ``fraction`` of its current turns, opening on a user message.
+
+        Used on round-0 ``ContextTooLongError`` before any output (2i). Returns True
+        when at least one earlier turn was dropped, False when only the current turn
+        remains and the window cannot shrink further.
+        """
+        window = [entry for entry in self.history if entry.seq >= self._window_start_seq]
+        user_indices = [
+            idx for idx, entry in enumerate(window) if _is_user_message(entry.payload)
+        ]
+        if len(user_indices) <= 1:
+            return False
+        drop_turns = max(1, int(len(user_indices) * (1.0 - max(0.0, min(0.95, fraction)))))
+        target_turn_idx = min(drop_turns, len(user_indices) - 1)
+        new_start_seq = window[user_indices[target_turn_idx]].seq
+        if new_start_seq <= self._window_start_seq:
+            return False
+        self._window_start_seq = new_start_seq
+        return True
+
+    def drop_trailing_turn_notices(self) -> None:
+        """Remove trailing turn-lifetime notices before re-emitting a retried round-0 notice."""
+        removed = False
+        while self.history and _lives_for_turn(self.history[-1].payload):
+            popped = self.history.pop()
+            self.history_token_count = max(0, self.history_token_count - popped.raw_token_count)
+            removed = True
+        if removed:
+            self.param.trigger("history")
 
     def _turn_view(self, entry: HistoryEntry, projected: Any) -> Any:
         """Earlier turns are shown without their reasoning: it lives for its turn."""

@@ -67,8 +67,13 @@ def test_each_request_reports_whether_it_only_appended():
 def test_one_shot_options_count_as_a_settings_change():
     llm = LLMChatElement(backend="mock", output_mode="atomic", script=["a", "b"])
     llm._generate_with_options([_user("one")])
-    llm._next_request_options = {"tool_choice": "none"}
-    response = llm._generate_with_options([_user("one"), MessagePayload(role="assistant", content="a")])
+    notice = MessagePayload(
+        role="system",
+        content="Words now.",
+        lifetime="turn",
+        request_options={"tool_choice": "none"},
+    )
+    response = llm._generate_with_options([_user("one"), MessagePayload(role="assistant", content="a"), notice])
 
     assert response.model.request_check["appended"] is True
     assert response.model.request_check["settings_changed"] is True

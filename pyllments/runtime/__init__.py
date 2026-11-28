@@ -10,6 +10,7 @@ __all__ = [
     "RunEvent",
     "RunOutcome",
     "RunShape",
+    "ToolAllowance",
 ]
 
 
@@ -26,6 +27,7 @@ def __getattr__(name: str):
         "RunEvent",
         "RunOutcome",
         "RunShape",
+        "ToolAllowance",
     }:
         from pyllments.runtime import run as _run
 

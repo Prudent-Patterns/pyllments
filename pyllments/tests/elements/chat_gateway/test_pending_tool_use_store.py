@@ -58,7 +58,6 @@ async def test_pending_store_roundtrip():
     restored = _deserialize_tool_use(loaded[0].payload_data)
     assert restored.model.executor_element_name == "main_tools"
     assert isinstance(restored.model.tool_calls, list)
-    assert not restored.is_bound
 
 
 @pytest.mark.asyncio
@@ -106,17 +105,16 @@ async def test_hydrate_pending_tool_uses_restores_permission_hook():
 
 
 @pytest.mark.asyncio
-async def test_hydrate_purges_when_executor_missing():
+async def test_hydrate_purges_when_already_resolved():
     store = InMemoryPendingToolUseStore()
-    payload = ToolUsePayload(executor_element_name="missing_tools")
-    payload.model.add_tool_call(
+    payload = ToolUsePayload(executor_element_name="main_tools")
+    idx = payload.model.add_tool_call(
         adapter_name="functions",
         tool_name="secret",
         model_tool_name="functions_secret",
         permission_required=True,
     )
-    index = payload.model.pending_permission_indices()[0]
-    payload.model.apply_permission_request([index])
+    payload.model.deny([idx], reason="already decided")
 
     await store.save_pending_tool_use(
         PendingToolUseSnapshot(
@@ -153,6 +151,8 @@ async def test_resolve_clears_pending_snapshot():
     )
     tools_pipe = PipeElement(name="tools_pipe")
     tool_use_el.ports.tool_use_output > gateway.ports.input["tool_use_input"]
+    gateway.ports.approved_tool_use_output > tool_use_el.ports.approved_tool_use_input
+    tool_use_el.ports.tool_result_output > gateway.ports.tool_result_input
     tools_pipe.ports.output["pipe_output"] > tool_use_el.ports.tool_request_structured_input
 
     await gateway.submit_message_async("Delete this")
@@ -197,6 +197,8 @@ async def test_supersede_clears_pending_snapshot():
     )
     tools_pipe = PipeElement(name="tools_pipe")
     tool_use_el.ports.tool_use_output > gateway.ports.input["tool_use_input"]
+    gateway.ports.approved_tool_use_output > tool_use_el.ports.approved_tool_use_input
+    tool_use_el.ports.tool_result_output > gateway.ports.tool_result_input
     tools_pipe.ports.output["pipe_output"] > tool_use_el.ports.tool_request_structured_input
 
     await gateway.submit_message_async("first")

@@ -44,7 +44,6 @@ def _graph(
     gateway = ChatGatewayElement(
         max_tool_rounds=max_tool_rounds, max_tool_failures=max_tool_failures, **gateway_args
     )
-    gateway.ports.request_options_output > llm.ports.request_options_input
 
     # The ledger takes each arrival before the builder sees it: connect these first.
     gateway.ports.message_output > history.ports.payload_emit_input
@@ -65,6 +64,8 @@ def _graph(
     tools.ports.tools_output > llm.ports.tools_input
     llm.ports.tool_use_output > tools.ports.tool_use_input
     tools.ports.tool_use_output > gateway.ports.tool_use_input
+    gateway.ports.approved_tool_use_output > tools.ports.approved_tool_use_input
+    tools.ports.tool_result_output > gateway.ports.tool_result_input
     return gateway, llm, tools
 
 

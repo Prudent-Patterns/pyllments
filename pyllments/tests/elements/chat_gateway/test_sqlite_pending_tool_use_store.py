@@ -39,7 +39,6 @@ async def test_sqlite_pending_store_roundtrip():
         restored = _deserialize_tool_use(loaded[0].payload_data)
         assert restored.model.executor_element_name == "main_tools"
         assert isinstance(restored.model.tool_calls, list)
-        assert not restored.is_bound
 
         await store.clear_pending_tool_use(loaded[0])
         assert await store.load_pending_tool_uses() == []

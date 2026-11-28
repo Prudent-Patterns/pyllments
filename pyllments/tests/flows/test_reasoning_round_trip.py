@@ -107,7 +107,8 @@ async def test_the_second_request_sends_round_one_back_as_anthropic_returned_it(
     await user.async_send_payload(MessagePayload(role="user", content="Is prednisone on my list?"))
     await llm.ports.output["tool_use_output"].drain()
     tool_use = bound.received_payloads[0]
-    await tool_use.execute_approved()
+    await tools.execute_tool_use_payload(tool_use)
+    tool_use.finish()
     await results.async_send_payload(tool_use)
     await llm.ports.output["tool_use_output"].drain()
 
@@ -166,7 +167,6 @@ async def test_through_the_gateway_each_request_only_appends(monkeypatch):
         projection_tiers={0: {}}, tokenizer_model="gpt-4o",
     )
     gateway = ChatGatewayElement(turn_notice_template="Round {{ round }}.")
-    gateway.ports.request_options_output > llm.ports.request_options_input
     gateway.ports.message_output > history.ports.payload_emit_input
     gateway.ports.tool_result_output > history.ports.payload_emit_input
     llm.ports.message_output > gateway.ports.assistant_message_input
@@ -184,6 +184,8 @@ async def test_through_the_gateway_each_request_only_appends(monkeypatch):
     tools.ports.tools_output > llm.ports.tools_input
     llm.ports.tool_use_output > tools.ports.tool_use_input
     tools.ports.tool_use_output > gateway.ports.tool_use_input
+    gateway.ports.approved_tool_use_output > tools.ports.approved_tool_use_input
+    tools.ports.tool_result_output > gateway.ports.tool_result_input
     await tools.model.await_ready()
     await tools.ports.output["tools_output"].drain()
 

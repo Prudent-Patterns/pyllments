@@ -141,6 +141,16 @@ class MessageModel(Model):
         ),
     )
 
+    request_options = param.Dict(
+        default=None,
+        allow_None=True,
+        doc=(
+            "Optional per-request LLM options carried with this message (e.g. "
+            "{'tool_choice': 'none'} on a last-round turn notice) so options travel "
+            "with the request payload rather than through a mutable side-channel (G5)."
+        ),
+    )
+
     strict_params = True
 
     def __init__(self, **params):
@@ -154,12 +164,15 @@ class MessageModel(Model):
         self.timestamp = time.time() if not self.timestamp else self.timestamp
 
         self._stream_task = None
+        self._atomic_task: asyncio.Task | None = None
+        self._atomic_error: BaseException | None = None
         self._active_stream_source = None
         self._stream_lock = None
         self._cancel_event: asyncio.Event | None = None
         self._usage_item: str | None = self.model_name
         self._request_input_tokens: int | None = None
         self._stream_received: bool = False
+        self._failed: bool = False
 
         if self.tokens is None and self.mode == 'atomic' and self.message_coroutine is None:
             self._set_finished_tokens()
@@ -461,6 +474,7 @@ class MessageModel(Model):
                     logger.debug("Completed message stream")
                     self.streamed = True
                     self.ready = True
+                    self.seal()
                     yield MessageStreamEvent(
                         type='done',
                         tool_calls=list(self.tool_calls) if self.tool_calls else None,
@@ -471,23 +485,29 @@ class MessageModel(Model):
                     self._finalize_partial_usage()
                     self._set_finished_tokens()
                     self.ready = True
+                    self.seal()
             except asyncio.CancelledError:
-                buffer = self._flush_content_buffer(buffer)
-                self._finalize_partial_usage()
-                self._set_finished_tokens()
-                self.cancelled = True
-                self.ready = True
+                if not self.is_sealed:
+                    buffer = self._flush_content_buffer(buffer)
+                    self._finalize_partial_usage()
+                    self._set_finished_tokens()
+                    self.cancelled = True
+                    self.ready = True
+                    self.seal()
                 yield MessageStreamEvent(type='cancelled', usage=self.usage)
                 raise
             except Exception as exc:
-                buffer = self._flush_content_buffer(buffer)
-                self._finalize_partial_usage()
-                self._set_finished_tokens()
-                self.ready = True
+                self._failed = True
+                if not self.is_sealed:
+                    buffer = self._flush_content_buffer(buffer)
+                    self._finalize_partial_usage()
+                    self._set_finished_tokens()
+                    self.ready = True
+                    self.seal()
                 yield MessageStreamEvent(type='error', error=str(exc), raw=exc, usage=self.usage)
                 raise
             finally:
-                if not self.streamed and (
+                if not self.is_sealed and not self.streamed and (
                     self._stream_received
                     or self.usage is not None
                     or self._request_input_tokens
@@ -496,6 +516,7 @@ class MessageModel(Model):
                     self._finalize_partial_usage()
                     self._set_finished_tokens()
                     self.ready = True
+                    self.seal()
                 await self._close_stream_source()
                 if (streamed_watchers := self.param.watchers.get('streamed')) is not None:
                     for watcher in streamed_watchers['value']:
@@ -513,13 +534,17 @@ class MessageModel(Model):
 
         Delegates to :meth:`aiter_events` with aggregation enabled.
         """
+        if self.streamed or self.cancelled:
+            return
         original_aggregate = self.aggregate_stream
-        self.aggregate_stream = True
+        if not self.is_sealed:
+            self.aggregate_stream = True
         try:
             async for _event in self.aiter_events():
                 pass
         finally:
-            self.aggregate_stream = original_aggregate
+            if not self.is_sealed:
+                self.aggregate_stream = original_aggregate
 
     def cancel(self):
         """
@@ -527,7 +552,7 @@ class MessageModel(Model):
 
         Stops further token consumption so upstream providers can tear down.
         """
-        if self.cancelled:
+        if self.cancelled or self.is_sealed:
             return
         self.cancelled = True
         self.ready = True
@@ -552,6 +577,36 @@ class MessageModel(Model):
                 else:
                     asyncio.run_coroutine_threadsafe(self._close_stream_source(), loop)
 
+    async def _resolve_atomic_coroutine(self) -> str:
+        """Await ``message_coroutine`` once in atomic mode, sealing on both success and failure."""
+        coro = self.message_coroutine
+        if coro is None:
+            return self.content
+        try:
+            response = await coro
+            self._take_reply_extras(response)
+            message = response.choices[0].message
+            self.content = message.content or ''
+            if hasattr(message, 'tool_calls') and message.tool_calls:
+                self.tool_calls = [
+                    tc.model_dump() if hasattr(tc, 'model_dump') else dict(tc)
+                    for tc in message.tool_calls
+                ]
+            self.message_coroutine = None
+            self._set_finished_tokens()
+            self.ready = True
+            self.seal()
+            return self.content
+        except BaseException as exc:
+            self._failed = True
+            self._atomic_error = exc
+            if not self.is_sealed:
+                self.message_coroutine = None
+                self._set_finished_tokens()
+                self.ready = True
+                self.seal()
+            raise
+
     async def aget_message(self) -> str:
         """
         Asynchronously retrieves the complete message content.
@@ -564,26 +619,20 @@ class MessageModel(Model):
             The complete message content.
         """
         if self.mode == 'atomic':
-            if self.message_coroutine is not None:
-                response = await self.message_coroutine
-                self._take_reply_extras(response)
-                message = response.choices[0].message
-                self.content = message.content or ''
-                if hasattr(message, 'tool_calls') and message.tool_calls:
-                    self.tool_calls = [
-                        tc.model_dump() if hasattr(tc, 'model_dump') else dict(tc)
-                        for tc in message.tool_calls
-                    ]
-                self.message_coroutine = None
-                self._set_finished_tokens()
-                self.ready = True
+            if self._atomic_error is not None:
+                raise self._atomic_error
+            if self.message_coroutine is not None or self._atomic_task is not None:
+                if self._atomic_task is None:
+                    self._atomic_task = asyncio.create_task(self._resolve_atomic_coroutine())
+                return await asyncio.shield(self._atomic_task)
             return self.content
         elif self.mode == 'stream':
             if not self.streamed and not self.cancelled:
                 if self._stream_task is None:
                     self._stream_task = asyncio.create_task(self.stream())
                 await self._stream_task
-                self.ready = True
+                if not self.is_sealed and not self.ready:
+                    self.ready = True
             return self.content
         else:
             raise ValueError(f"Unsupported mode: {self.mode}")

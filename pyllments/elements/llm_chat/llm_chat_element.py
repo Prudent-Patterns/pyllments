@@ -66,13 +66,11 @@ class LLMChatElement(Element):
             if initial_model:
                 self._backend_cache[str(initial_model)] = self.model
         self.param.watch(self._on_backend_change, 'backend')
-        self._next_request_options: dict | None = None
         self._requests = RequestTracker()
         self._message_output_setup()
         self._tool_use_output_setup()
         self._messages_emit_input_setup()
         self._tools_input_setup()
-        self._request_options_input_setup()
 
     def _extract_model_params(self, params: dict) -> dict:
         element_param_names = {'backend', 'generate_content_on_emit', 'provider_params'}
@@ -191,7 +189,12 @@ class LLMChatElement(Element):
         except Exception as exc:
             logger.debug(f"Skipping proposed tool-use emission after reply failure: {exc}")
             run = self.active_run
-            if run is not None and not run.is_done and not run.is_cancelling:
+            if (
+                run is not None
+                and (self.flow is None or self.flow.gateway is None)
+                and not run.is_done
+                and not run.is_cancelling
+            ):
                 run.fail(exc)
             return
         if model.cancelled:
@@ -248,15 +251,21 @@ class LLMChatElement(Element):
             payload_type=Union[MessagePayload, List[Union[MessagePayload, ToolUsePayload]]]
         )
 
-    def _generate_with_options(self, payloads):
-        """Call the backend, merging run shape + one-shot options for this call only.
+    def _generate_with_options(self, payloads, *, request_options: dict | None = None):
+        """Call the backend, merging run shape + per-request options for this call only.
 
-        The backend builds its request inside ``generate_response``, so temporary
-        ``model_args`` and timeouts are restored immediately in ``finally``;
-        nothing leaks to later runs.
+        Per-request options travel with the triggering payload (e.g. the trailing
+        turn notice's ``request_options``) or as an explicit argument rather than
+        through a mutable side-channel slot (G5/G10). The backend builds its request
+        inside ``generate_response``, so temporary ``model_args`` and timeouts are
+        restored immediately in ``finally``; nothing leaks to later runs.
         """
-        options = self._next_request_options
-        self._next_request_options = None
+        options: dict | None = dict(request_options) if request_options else None
+        if options is None and payloads:
+            last_model = getattr(payloads[-1], 'model', None)
+            carried = getattr(last_model, 'request_options', None)
+            if isinstance(carried, dict) and carried:
+                options = dict(carried)
 
         run = self.active_run
         shape = run.shape if run is not None else None
@@ -315,18 +324,6 @@ class LLMChatElement(Element):
         if run is not None:
             run.register_reply(response)
         return response
-
-    def _request_options_input_setup(self):
-        async def unpack(payload: StructuredPayload):
-            """Options for the next request only, e.g. ``{"tool_choice": "none"}``. Empty dict or None clears."""
-            data = payload.model.data
-            self._next_request_options = dict(data) if isinstance(data, dict) and data else None
-
-        self.ports.add_input(
-            name='request_options_input',
-            unpack_payload_callback=unpack,
-            payload_type=StructuredPayload,
-        )
 
     def _tools_input_setup(self):
         async def unpack(payload: StructuredPayload):
