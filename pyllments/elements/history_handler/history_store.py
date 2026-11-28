@@ -68,15 +68,20 @@ def _serialize_message(payload: MessagePayload) -> dict:
 
 
 def _deserialize_message(data: dict) -> MessagePayload:
+    mode = data.get("mode", "atomic")
     kwargs: dict[str, Any] = {
         "role": data["role"],
         "content": data["content"],
-        "mode": data.get("mode", "atomic"),
+        "mode": mode,
         "timestamp": data["timestamp"],
         "tool_calls": list(data.get("tool_calls") or []),
         "tool_call_id": data.get("tool_call_id"),
         "tool_name": data.get("tool_name"),
     }
+    if mode == "stream":
+        # A serialized history message has already finished streaming.
+        kwargs["streamed"] = True
+        kwargs["ready"] = True
     if data.get("tokens") is not None:
         kwargs["tokens"] = int(data["tokens"])
     if data.get("tokens_source") is not None:

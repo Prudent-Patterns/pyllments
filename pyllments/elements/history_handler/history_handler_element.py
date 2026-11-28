@@ -54,6 +54,7 @@ class HistoryHandlerElement(Element):
         super().__init__(**params)
         self.context_view = None
         self.model = HistoryHandlerModel(**params)
+        self.model._context_limit_getter = self._shape_history_tokens
 
         self._payload_input_setup()
         self._payload_emit_input_setup()
@@ -61,6 +62,12 @@ class HistoryHandlerElement(Element):
         self._summary_input_setup()
         self._context_output_setup()
         self._summary_candidate_output_setup()
+
+    def _shape_history_tokens(self) -> int | None:
+        run = self.active_run
+        if run is not None and run.shape.history_tokens is not None:
+            return int(run.shape.history_tokens)
+        return None
 
     async def _ensure_store_ready(self):
         """Wait for persisted history hydration before context-sensitive operations."""

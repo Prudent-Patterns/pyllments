@@ -17,6 +17,24 @@ if TYPE_CHECKING:
     import panel as pn
 
 
+def apply_effort_arg(backend_name: str, model_name: str, effort: str, args: dict) -> dict:
+    """Map provider-neutral ``effort`` onto the provider's request field without mutating ``args``."""
+    out = dict(args)
+    target = (backend_name or "").lower()
+    mname = (model_name or "").lower()
+    if target == "anthropic" or mname.startswith("anthropic/") or "claude" in mname:
+        existing = dict(out.get("output_config") or {})
+        existing["effort"] = effort
+        out["output_config"] = existing
+    elif target == "openai" or mname.startswith("openai/") or mname.startswith(("gpt-", "o1", "o3", "o4")):
+        existing = dict(out.get("reasoning") or {})
+        existing["effort"] = effort
+        out["reasoning"] = existing
+    else:
+        out["effort"] = effort
+    return out
+
+
 class LLMChatElement(Element):
     """Responsible for using LLMs to respond to messages and sets of messages"""
 
@@ -42,6 +60,11 @@ class LLMChatElement(Element):
         # Keep model construction explicit so backend swapping remains transparent.
         self._model_init_params = self._extract_model_params(params)
         self.model = self._create_model(self.backend, self._model_init_params)
+        self._backend_cache: dict[str, object] = {}
+        if self.backend == 'auto':
+            initial_model = self._model_init_params.get('model_name')
+            if initial_model:
+                self._backend_cache[str(initial_model)] = self.model
         self.param.watch(self._on_backend_change, 'backend')
         self._next_request_options: dict | None = None
         self._requests = RequestTracker()
@@ -167,6 +190,9 @@ class LLMChatElement(Element):
                 await model.await_ready()
         except Exception as exc:
             logger.debug(f"Skipping proposed tool-use emission after reply failure: {exc}")
+            run = self.active_run
+            if run is not None and not run.is_done and not run.is_cancelling:
+                run.fail(exc)
             return
         if model.cancelled:
             return
@@ -174,6 +200,21 @@ class LLMChatElement(Element):
         if payload is None:
             return
         await self.ports.output['tool_use_output'].stage_emit(payload=payload)
+
+    def _model_for_run(self, run):
+        """Select (and cache) the backend model for ``run.shape.model`` without mutating ``self.model``."""
+        if run is None or not run.shape.model or self.backend != 'auto':
+            return self.model
+        requested = str(run.shape.model)
+        cached = self._backend_cache.get(requested)
+        if cached is None:
+            params = {**self._model_init_params, 'model_name': requested}
+            cached = self._create_model('auto', params)
+            self._backend_cache[requested] = cached
+        tools = getattr(self.model, 'tools', None)
+        if tools is not None and hasattr(cached, 'tools'):
+            cached.tools = tools
+        return cached
 
     def _messages_emit_input_setup(self):
         async def unpack(payload: Union[MessagePayload, List[Union[MessagePayload, ToolUsePayload]]]):
@@ -198,7 +239,7 @@ class LLMChatElement(Element):
                 await response.model.aget_message()
             await self.ports.output['message_output'].stage_emit(message_payload=response)
             self.ports.output['tool_use_output'].track_task(
-                schedule_task(self._emit_proposed_tool_use(response))
+                self.spawn(self._emit_proposed_tool_use(response))
             )
 
         self.ports.add_input(
@@ -208,28 +249,62 @@ class LLMChatElement(Element):
         )
 
     def _generate_with_options(self, payloads):
-        """Call the backend, with any one-shot request options merged in for this call only.
+        """Call the backend, merging run shape + one-shot options for this call only.
 
-        The backend builds its request inside ``generate_response``, so a
-        temporary ``model_args`` is enough; the options never reach a later
-        call, and the tool list and prompt are untouched.
+        The backend builds its request inside ``generate_response``, so temporary
+        ``model_args`` and timeouts are restored immediately in ``finally``;
+        nothing leaks to later runs.
         """
         options = self._next_request_options
         self._next_request_options = None
-        base = dict(getattr(self.model, 'model_args', None) or {})
+
+        run = self.active_run
+        shape = run.shape if run is not None else None
+        target_model = self._model_for_run(run)
+
+        base = dict(getattr(target_model, 'model_args', None) or {})
+        effective = dict(base)
+        if shape is not None:
+            if shape.max_tokens is not None:
+                effective['max_tokens'] = int(shape.max_tokens)
+            if shape.effort:
+                backend_label = type(target_model).__name__.lower().replace('chatmodel', '')
+                effective = apply_effort_arg(
+                    backend_label,
+                    shape.model or getattr(target_model, 'model_name', '') or '',
+                    shape.effort,
+                    effective,
+                )
+        if options:
+            effective.update(options)
+
         report = self._requests.check(payloads, {
-            'model': (type(self.model).__name__, getattr(self.model, 'model_name', None)),
-            'tools': getattr(self.model, 'tools', None),
-            'options': {**base, **(options or {})},
+            'model': (type(target_model).__name__, getattr(target_model, 'model_name', None)),
+            'tools': getattr(target_model, 'tools', None),
+            'options': effective,
         })
-        if not options:
-            response = self.model.generate_response(payloads)
-        else:
-            self.model.model_args = {**base, **options}
-            try:
-                response = self.model.generate_response(payloads)
-            finally:
-                self.model.model_args = base
+
+        saved_timeouts: dict[str, object] = {}
+        if shape is not None:
+            for attr, val in (
+                ('first_byte_timeout', shape.first_byte_timeout),
+                ('stream_idle_timeout', shape.stream_idle_timeout),
+            ):
+                if val is not None and hasattr(target_model, attr):
+                    saved_timeouts[attr] = getattr(target_model, attr)
+                    setattr(target_model, attr, val)
+
+        changed_args = effective != base
+        if changed_args:
+            target_model.model_args = effective
+        try:
+            response = target_model.generate_response(payloads)
+        finally:
+            if changed_args:
+                target_model.model_args = base
+            for attr, prev in saved_timeouts.items():
+                setattr(target_model, attr, prev)
+
         response.model.request_check = report
         if report['same_turn'] and not report['appended']:
             logger.warning(
@@ -237,13 +312,15 @@ class LLMChatElement(Element):
                 "cache misses from there, and returned reasoning may be dropped",
                 report['changed_at'],
             )
+        if run is not None:
+            run.register_reply(response)
         return response
 
     def _request_options_input_setup(self):
         async def unpack(payload: StructuredPayload):
-            """Options for the next request only, e.g. ``{"tool_choice": "none"}``."""
+            """Options for the next request only, e.g. ``{"tool_choice": "none"}``. Empty dict or None clears."""
             data = payload.model.data
-            self._next_request_options = dict(data) if isinstance(data, dict) else None
+            self._next_request_options = dict(data) if isinstance(data, dict) and data else None
 
         self.ports.add_input(
             name='request_options_input',

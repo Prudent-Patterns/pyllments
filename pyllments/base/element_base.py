@@ -10,6 +10,7 @@ from pyllments.ports.ports import Ports
 from pyllments.ports.hooks import HookPolicy
 from pyllments.base.component_base import Component
 from pyllments.base.model_base import Model
+from pyllments.runtime.scheduler import schedule_task
 
 class Element(Component):
     """Base class for all elements in the framework"""
@@ -46,7 +47,21 @@ class Element(Component):
         self.logger = logger.bind(name=self.__class__.__module__, element=self.name)
         if self.hook_policy is None:
             self.hook_policy = HookPolicy()
+        self.flow = None
         self.ports = Ports(containing_element=self)
+
+    @property
+    def active_run(self):
+        """The live Run on this element's Flow, or None when idle or standalone."""
+        flow = getattr(self, 'flow', None)
+        return flow.run if flow is not None else None
+
+    def spawn(self, coro, *, name: str | None = None):
+        """Spawn a background task owned by the active Run (or fallback scheduler)."""
+        run = self.active_run
+        if run is not None:
+            return run.spawn(coro, name=name)
+        return schedule_task(coro)
 
     def inject_payload_css(self, create_view_method: Callable, name=None, **kwargs):
         """Injects CSS from the Element's CSS folder into Payload view methods.

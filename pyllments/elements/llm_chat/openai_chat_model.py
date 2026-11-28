@@ -4,7 +4,7 @@ from typing import Any
 import param
 from pyllments.common.local_env import load_local_env
 
-from pyllments.elements.llm_chat.http_chat_model import HttpChatModel, wrap_json
+from pyllments.elements.llm_chat.http_chat_model import HttpChatModel, _UNSET, wrap_json
 from pyllments.payloads.message import MessagePayload
 from pyllments.payloads.message.openai_responses import (
     to_responses_input,
@@ -219,14 +219,31 @@ class OpenAIChatModel(HttpChatModel):
     def _item(self) -> str:
         return self.model_name if "/" in self.model_name else f"openai/{self.model_name}"
 
-    async def _atomic_response(self, url: str, headers: dict[str, str], body: dict[str, Any]):
-        response = await self._http_post(url, headers, body, stream=False)
+    async def _atomic_response(
+        self, url: str, headers: dict[str, str], body: dict[str, Any], *, first_byte_timeout=_UNSET
+    ):
+        with self._scoped_timeouts(first_byte_timeout=first_byte_timeout):
+            response = await self._http_post(url, headers, body, stream=False)
         return wrap_json(_completion(response, item=self._item()))
 
-    async def _stream_events(self, url: str, headers: dict[str, str], body: dict[str, Any]):
-        events = await self._http_post(url, headers, body, stream=True)
+    async def _stream_events(
+        self,
+        url: str,
+        headers: dict[str, str],
+        body: dict[str, Any],
+        *,
+        first_byte_timeout=_UNSET,
+        stream_idle_timeout=_UNSET,
+    ):
+        with self._scoped_timeouts(
+            first_byte_timeout=first_byte_timeout,
+            stream_idle_timeout=stream_idle_timeout,
+        ):
+            events = await self._http_post(url, headers, body, stream=True)
         decoder = _StreamDecoder(item=self._item())
-        async for event in self._iter_with_idle_timeout(events):
+        async for event in self._iter_with_idle_timeout(
+            events, stream_idle_timeout=stream_idle_timeout
+        ):
             chunk = decoder.decode(event)
             if chunk is not None:
                 yield wrap_json(chunk)
@@ -235,11 +252,15 @@ class OpenAIChatModel(HttpChatModel):
     def generate_response(self, messages: list[MessagePayload]) -> MessagePayload:
         """Send the conversation to OpenAI; the reply as a MessagePayload."""
         item = self._item()
+        fb = self.first_byte_timeout
+        idle = self.stream_idle_timeout
         if self.output_mode == "atomic":
             url, headers, body = self._request(messages, stream=False)
             return MessagePayload(
                 role="assistant",
-                message_coroutine=self._atomic_response(url, headers, body),
+                message_coroutine=self._atomic_response(
+                    url, headers, body, first_byte_timeout=fb
+                ),
                 mode="atomic",
                 model_name=item,
             )
@@ -247,7 +268,13 @@ class OpenAIChatModel(HttpChatModel):
             url, headers, body = self._request(messages, stream=True)
             reply = MessagePayload(
                 role="assistant",
-                message_coroutine=self._stream_events(url, headers, body),
+                message_coroutine=self._stream_events(
+                    url,
+                    headers,
+                    body,
+                    first_byte_timeout=fb,
+                    stream_idle_timeout=idle,
+                ),
                 mode="stream",
                 model_name=item,
             )

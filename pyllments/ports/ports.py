@@ -153,6 +153,25 @@ class Port(param.Parameterized):
                  return False
 
 
+def _current_task_run_id() -> str | None:
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        return None
+    return getattr(task, "_pyllments_run_id", None) if task is not None else None
+
+
+def _payload_run_id(payload: Any) -> str | None:
+    """Read an explicit run_id on a payload (if set by a caller/test)."""
+    if isinstance(payload, list):
+        for item in payload:
+            rid = _payload_run_id(item)
+            if rid is not None:
+                return rid
+        return None
+    return getattr(payload, "_run_id", None)
+
+
 class ReentrantDeliveryError(RuntimeError):
     """A payload arrived at a port from inside that port's own processing."""
 
@@ -223,7 +242,9 @@ class InputPort(Port):
 
         self.payload_type = annotations[first_param.name]
     
-    async def receive(self, payload: Payload, output_port: 'OutputPort') -> None:
+    async def receive(
+        self, payload: Payload, output_port: 'OutputPort', *, run_id: str | None = None
+    ) -> None:
         """
         Process a received payload, ensuring sequential processing.
         Await readiness if a readiness check is provided.
@@ -237,6 +258,18 @@ class InputPort(Port):
         """
         if not self.unpack_payload_callback:
             raise ValueError(f"unpack_payload_callback must be set for port '{self.name}'")
+
+        # Drop late emissions from an already-ended run on this flow (G11) without mutating payloads.
+        flow = getattr(self.containing_element, "flow", None)
+        if flow is not None:
+            rid = run_id or _current_task_run_id() or _payload_run_id(payload)
+            if rid is not None and flow.is_ended_run(rid):
+                logger.debug(
+                    "Dropping late payload from ended run {} on input port '{}'",
+                    rid,
+                    self.name,
+                )
+                return
         
         # Ensure readiness before processing
         if self.readiness_check and not self._is_ready:
@@ -455,7 +488,7 @@ class OutputPort(Port):
             for name, type_ in annotations.items()
         }
     
-    async def _deliver_payload(self, payload) -> None:
+    async def _deliver_payload(self, payload, *, run_id: str | None = None) -> None:
         """Deliver a packed payload to connected input ports in connection order."""
         if diagnostics_enabled():
             logger.trace(
@@ -464,7 +497,7 @@ class OutputPort(Port):
                 len(self.input_ports),
             )
         for port in self.input_ports:
-            await port.receive(payload, self)
+            await port.receive(payload, self, run_id=run_id)
             await self._fire_hook(
                 "delivered",
                 payload=payload,
@@ -671,9 +704,11 @@ class OutputPort(Port):
                 if self.readiness_check:
                     await self.readiness_check()
                 payload = await self._pack_payload()
+                active_run = getattr(self.containing_element, "active_run", None)
+                emit_run_id = _current_task_run_id() or (active_run.run_id if active_run is not None else None)
                 await self._fire_hook("before_emit", payload=payload)
                 log_emit(self, payload)
-                await self._deliver_payload(payload)
+                await self._deliver_payload(payload, run_id=emit_run_id)
                 await self._fire_hook("emitted", payload=payload)
                 if self.latched:
                     self._latched_payload = payload
@@ -785,9 +820,11 @@ class OutputPort(Port):
                 if self.readiness_check:
                     await self.readiness_check()
                 payload = await self._pack_payload()
+                active_run = getattr(self.containing_element, "active_run", None)
+                emit_run_id = _current_task_run_id() or (active_run.run_id if active_run is not None else None)
                 await self._fire_hook("before_emit", payload=payload)
                 log_emit(self, payload)
-                await input_port.receive(payload, self)
+                await input_port.receive(payload, self, run_id=emit_run_id)
                 await self._fire_hook(
                     "delivered",
                     payload=payload,

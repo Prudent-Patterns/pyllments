@@ -9,6 +9,8 @@ response into the JSON objects of its server-sent events.
 
 import asyncio
 import codecs
+import contextlib
+import contextvars
 import json
 import urllib.error
 import urllib.request
@@ -19,6 +21,14 @@ import param
 from pyllments.base.model_base import Model
 
 DONE = object()
+_UNSET = object()
+
+_REQ_FIRST_BYTE_TIMEOUT: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "pyllments_first_byte_timeout", default=_UNSET
+)
+_REQ_STREAM_IDLE_TIMEOUT: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "pyllments_stream_idle_timeout", default=_UNSET
+)
 
 
 class _AttrMap:
@@ -71,9 +81,33 @@ def parse_sse_line(line: str):
 _TRANSIENT_MARKERS = ("429", "500", "502", "503", "504", "529", "overload", "timeout", "timed out",
                       "capacity", "temporar", "unavailable", "rate limit", "too many requests")
 
+_CONTEXT_TOO_LONG_MARKERS = (
+    "prompt is too long",
+    "context_length_exceeded",
+    "maximum context length",
+    "input is too long",
+    "too many tokens",
+    "exceeds the maximum number of tokens",
+    "exceeds the context window",
+)
+
+
+class ContextTooLongError(ValueError):
+    """Raised when a provider rejects a request because the prompt exceeds its context limit."""
+
+
+def is_context_too_long(payload: Any, status: int | None = None) -> bool:
+    """Return True if an HTTP 400 provider error indicates the prompt exceeded the context window."""
+    if status is not None and status != 400:
+        return False
+    text = str(payload).lower()
+    return any(marker in text for marker in _CONTEXT_TOO_LONG_MARKERS)
+
 
 def is_transient(exc: BaseException) -> bool:
     """A failure worth one more try: the provider was busy or the line dropped, not a bad request."""
+    if isinstance(exc, ContextTooLongError):
+        return False
     text = str(exc).lower()
     if "400" in text or "bad request" in text or "validation" in text or "401" in text or "403" in text:
         return False
@@ -121,6 +155,31 @@ class HttpChatModel(Model):
 
     error_label = "Chat request failed"
 
+    @contextlib.contextmanager
+    def _scoped_timeouts(self, first_byte_timeout: Any = _UNSET, stream_idle_timeout: Any = _UNSET):
+        """Bind snapshotted per-request timeouts across async execution without changing _http_post signatures."""
+        fb_tok = _REQ_FIRST_BYTE_TIMEOUT.set(first_byte_timeout) if first_byte_timeout is not _UNSET else None
+        idle_tok = _REQ_STREAM_IDLE_TIMEOUT.set(stream_idle_timeout) if stream_idle_timeout is not _UNSET else None
+        try:
+            yield
+        finally:
+            if fb_tok is not None:
+                _REQ_FIRST_BYTE_TIMEOUT.reset(fb_tok)
+            if idle_tok is not None:
+                _REQ_STREAM_IDLE_TIMEOUT.reset(idle_tok)
+
+    def _effective_first_byte_timeout(self, override: Any = _UNSET):
+        if override is not _UNSET:
+            return override
+        scoped = _REQ_FIRST_BYTE_TIMEOUT.get()
+        return self.first_byte_timeout if scoped is _UNSET else scoped
+
+    def _effective_stream_idle_timeout(self, override: Any = _UNSET):
+        if override is not _UNSET:
+            return override
+        scoped = _REQ_STREAM_IDLE_TIMEOUT.get()
+        return self.stream_idle_timeout if scoped is _UNSET else scoped
+
     async def _await_with_timeout(self, coro, timeout: float | None, label: str):
         if timeout is None:
             return await coro
@@ -129,15 +188,18 @@ class HttpChatModel(Model):
         except asyncio.TimeoutError as exc:
             raise TimeoutError(f"{self.error_label}: {label} after {timeout}s") from exc
 
-    async def _iter_with_idle_timeout(self, events: AsyncIterator[Any]) -> AsyncIterator[Any]:
+    async def _iter_with_idle_timeout(
+        self, events: AsyncIterator[Any], *, stream_idle_timeout: Any = _UNSET
+    ) -> AsyncIterator[Any]:
         """Yield from ``events``, failing with TimeoutError if silence exceeds ``stream_idle_timeout``."""
+        idle_limit = self._effective_stream_idle_timeout(stream_idle_timeout)
         iterator = aiter(events)
         try:
             while True:
                 try:
                     event = await self._await_with_timeout(
                         anext(iterator),
-                        self.stream_idle_timeout,
+                        idle_limit,
                         "stream stalled",
                     )
                 except StopAsyncIteration:
@@ -155,9 +217,15 @@ class HttpChatModel(Model):
         prefix = self.error_label
         if status is not None:
             prefix = f"{prefix} ({status})"
-        raise ValueError(f"{prefix}: {payload}")
+        message = f"{prefix}: {payload}"
+        if is_context_too_long(payload, status):
+            raise ContextTooLongError(message)
+        raise ValueError(message)
 
-    async def _iter_response_lines(self, response) -> AsyncIterator[str]:
+    async def _iter_response_lines(
+        self, response, *, stream_idle_timeout: Any = _UNSET
+    ) -> AsyncIterator[str]:
+        idle_limit = self._effective_stream_idle_timeout(stream_idle_timeout)
         body = getattr(response, "body", None)
         get_reader = getattr(body, "getReader", None) if body is not None else None
         if get_reader is None:
@@ -173,7 +241,7 @@ class HttpChatModel(Model):
             while True:
                 chunk = await self._await_with_timeout(
                     reader.read(),
-                    self.stream_idle_timeout,
+                    idle_limit,
                     "stream stalled",
                 )
                 done = bool(getattr(chunk, "done", False))
@@ -205,7 +273,19 @@ class HttpChatModel(Model):
                 break
             yield parsed
 
-    async def _workers_http_post(self, fetch, url: str, headers: dict[str, str], body: dict[str, Any], stream: bool):
+    async def _workers_http_post(
+        self,
+        fetch,
+        url: str,
+        headers: dict[str, str],
+        body: dict[str, Any],
+        stream: bool,
+        *,
+        first_byte_timeout: Any = _UNSET,
+        stream_idle_timeout: Any = _UNSET,
+    ):
+        fb_limit = self._effective_first_byte_timeout(first_byte_timeout)
+        idle_limit = self._effective_stream_idle_timeout(stream_idle_timeout)
         response = await self._await_with_timeout(
             fetch(
                 url,
@@ -213,7 +293,7 @@ class HttpChatModel(Model):
                 headers=headers,
                 body=json.dumps(body),
             ),
-            self.first_byte_timeout,
+            fb_limit,
             "first-byte timeout",
         )
         status = int(getattr(response, "status", 0) or 0)
@@ -225,12 +305,23 @@ class HttpChatModel(Model):
                 payload = text
             self._raise_http_error(payload, status)
         if stream:
-            return self._iter_sse_payloads(self._iter_response_lines(response))
+            return self._iter_sse_payloads(
+                self._iter_response_lines(response, stream_idle_timeout=idle_limit)
+            )
         text = await response.text()
         return json.loads(text) if text else {}
 
-    async def _stdlib_http_post(self, url: str, headers: dict[str, str], body: dict[str, Any], stream: bool):
-        timeout = float(self.first_byte_timeout) if self.first_byte_timeout is not None else None
+    async def _stdlib_http_post(
+        self,
+        url: str,
+        headers: dict[str, str],
+        body: dict[str, Any],
+        stream: bool,
+        *,
+        first_byte_timeout: Any = _UNSET,
+    ):
+        fb_limit = self._effective_first_byte_timeout(first_byte_timeout)
+        timeout = float(fb_limit) if fb_limit is not None else None
 
         def _call() -> tuple[int, str]:
             request = urllib.request.Request(
@@ -245,11 +336,11 @@ class HttpChatModel(Model):
                     return int(response.status), response.read().decode("utf-8")
             except urllib.error.HTTPError as exc:
                 err_body = exc.read().decode("utf-8", errors="replace")
-                raise ValueError(f"{self.error_label} ({exc.code}): {err_body}") from exc
+                self._raise_http_error(err_body, exc.code)
 
         _status, text = await self._await_with_timeout(
             asyncio.to_thread(_call),
-            self.first_byte_timeout,
+            fb_limit,
             "first-byte timeout",
         )
         if stream:

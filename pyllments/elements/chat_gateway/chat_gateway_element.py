@@ -112,8 +112,22 @@ class ChatGatewayElement(Element):
     def __init__(self, **params):
         super().__init__(**params)
         self.model = ChatGatewayModel(**params)
+        self.model._max_tool_rounds_getter = self._shape_tool_rounds
         self._pending_abort_tasks: set[asyncio.Task] = set()
         self._setup_ports()
+
+    def _shape_tool_rounds(self) -> int | None:
+        run = self.active_run
+        if run is not None and run.shape.tool_rounds is not None:
+            return int(run.shape.tool_rounds)
+        return None
+
+    async def _emit_round0_request_options(self) -> None:
+        """Set or clear one-shot tool_choice options before round 0's turn notice."""
+        if not self.ports.output["request_options_output"].input_ports:
+            return
+        options = {"tool_choice": "none"} if self.model.effective_max_tool_rounds() == 0 else {}
+        await self.ports.output["request_options_output"].stage_emit(payload=options)
 
     def _setup_ports(self):
         self._message_output_setup()
@@ -209,7 +223,7 @@ class ChatGatewayElement(Element):
 
             round_index = state.rounds - 1
             self.ports.output["assistant_message_output"].track_task(
-                schedule_task(self._watch_reply(turn_id, round_index, payload))
+                self.spawn(self._watch_reply(turn_id, round_index, payload))
             )
 
             await self._invoke_hook(
@@ -241,17 +255,18 @@ class ChatGatewayElement(Element):
 
             try:
                 verdict = self.model.tool_rounds_over_budget(turn_id)
+                max_rounds = self.model.effective_max_tool_rounds()
                 if verdict == "fail":
                     self.model.fail_turn(
                         turn_id,
                         f"tool_round_budget_exhausted: the model kept calling tools past "
-                        f"{self.model.max_tool_rounds} rounds",
+                        f"{max_rounds} rounds",
                     )
                     return
                 if verdict == "deny":
                     payload.model.deny(
                         reason=(
-                            f"Tool round budget reached ({self.model.max_tool_rounds} rounds). "
+                            f"Tool round budget reached ({max_rounds} rounds). "
                             "Answer with what you have."
                         ),
                         decided_by="gateway",
@@ -729,6 +744,7 @@ class ChatGatewayElement(Element):
                 turn_id,
             )
             await self.ports.output["message_output"].stage_emit(payload=user_message)
+            await self._emit_round0_request_options()
             await self._emit_turn_notice(turn_id)
         except Exception as exc:
             self.model.fail_turn(turn_id, str(exc))
@@ -779,12 +795,13 @@ class ChatGatewayElement(Element):
                     turn_id,
                 )
                 await self.ports.output["message_output"].stage_emit(payload=user_message)
+                await self._emit_round0_request_options()
                 await self._emit_turn_notice(turn_id)
             except Exception as exc:
                 self.logger.error(f"Turn submission failed for {turn_id}: {exc}")
                 self.model.fail_turn(turn_id, str(exc))
 
-        schedule_task(_emit())
+        self.spawn(_emit())
         return TurnHandle(turn_id=turn_id, user_message=user_message, gateway=self)
 
     def cancel(self, turn_id: str) -> None:
@@ -804,6 +821,6 @@ class ChatGatewayElement(Element):
         async def _abort():
             await self._abort_branch_tool_work(owner, reason="Turn cancelled by user")
 
-        task = schedule_task(_abort())
+        task = self.spawn(_abort())
         self._pending_abort_tasks.add(task)
         task.add_done_callback(self._pending_abort_tasks.discard)

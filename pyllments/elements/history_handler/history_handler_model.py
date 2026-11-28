@@ -105,6 +105,8 @@ class HistoryHandlerModel(Model):
         self._window_start_seq = 0
         self._turn = 0
         self._store_load_task = None
+        self._context_limit_getter = None
+        self._managed_by_flow = False
         # Only prefetch when a loop is already running. Workers construct
         # elements from sync code; an orphan task on a new unused loop hangs
         # await_store_ready forever.
@@ -192,13 +194,123 @@ class HistoryHandlerModel(Model):
             entry_id=new_entry_id(),
         )
 
+    def _effective_context_limit(self) -> int:
+        if self._context_limit_getter is not None:
+            override = self._context_limit_getter()
+            if override is not None:
+                return int(override)
+        return int(self.context_token_limit)
+
+    def _effective_history_limit(self) -> int:
+        ctx = self._effective_context_limit()
+        return max(int(self.history_token_limit), ctx * 2) if self._context_limit_getter is not None else int(self.history_token_limit)
+
+    def export_records(self) -> List[dict[str, Any]]:
+        """Serialize non-ephemeral ledger entries (with tokens & usage) for Flow cache storage."""
+        exported: List[dict[str, Any]] = []
+        for entry in self.history:
+            if _lives_for_turn(entry.payload):
+                continue
+            record = payload_to_record(
+                entry.entry_id,
+                entry.payload,
+                entry.raw_token_count,
+                entry.summarized,
+            )
+            if record is None:
+                continue
+            exported.append(
+                {
+                    "entry_id": record.entry_id,
+                    "timestamp": record.timestamp,
+                    "payload_type": record.payload_type,
+                    "payload_data": record.payload_data,
+                    "raw_token_count": record.raw_token_count,
+                    "summarized": record.summarized,
+                    "metadata": dict(entry.metadata or record.metadata or {}),
+                }
+            )
+        return exported
+
+    def _effective_tier_intervals(self) -> List[TierInterval]:
+        ctx = self._effective_context_limit()
+        if ctx != self.context_token_limit:
+            return normalize_projection_tiers(self.projection_tiers, ctx)
+        return self._tier_intervals
+
+    def load_records(self, records: List[dict[str, Any]]) -> dict[str, int]:
+        """Replace in-memory history from cached record dicts, never hydrating tokens as 0."""
+        self.history = deque()
+        self.history_token_count = 0
+        self._next_seq = 0
+        self._window_start_seq = 0
+        self._turn = 0
+        self._pending_append_records.clear()
+        self._pending_delete_ids.clear()
+        self._last_summary_candidate_entry_ids.clear()
+
+        entries: List[HistoryEntry] = []
+        for raw in records or []:
+            if isinstance(raw, HistoryRecord):
+                record = raw
+            elif isinstance(raw, dict):
+                record = HistoryRecord(
+                    entry_id=str(raw.get("entry_id") or new_entry_id()),
+                    timestamp=float(raw.get("timestamp") or 0.0),
+                    payload_type=str(raw.get("payload_type") or ""),
+                    payload_data=dict(raw.get("payload_data") or {}),
+                    raw_token_count=int(raw.get("raw_token_count") or 0),
+                    summarized=bool(raw.get("summarized", False)),
+                    metadata=dict(raw.get("metadata") or {}),
+                )
+            else:
+                continue
+            payload = record_to_payload(record)
+            if payload is None:
+                continue
+            payload_tokens = getattr(getattr(payload, "model", None), "tokens", None)
+            if isinstance(payload_tokens, int) and payload_tokens > 0:
+                raw_tokens = payload_tokens
+            elif record.raw_token_count > 0:
+                raw_tokens = record.raw_token_count
+                if hasattr(payload.model, "tokens"):
+                    payload.model.tokens = raw_tokens
+                    if hasattr(payload.model, "tokens_source") and payload.model.tokens_source is None:
+                        payload.model.tokens_source = "estimated"
+            else:
+                raw_tokens = payload_token_count(payload, self.tokenizer_model)
+            entries.append(
+                HistoryEntry(
+                    payload=payload,
+                    raw_token_count=raw_tokens,
+                    timestamp=record.timestamp,
+                    entry_id=record.entry_id,
+                    summarized=record.summarized,
+                    metadata=record.metadata,
+                )
+            )
+
+        entries, repair_stats = repair_tool_pairs(entries, tokenizer_model=self.tokenizer_model)
+        if repair_stats["synthesized_results"] or repair_stats["dropped_orphans"]:
+            if self.logger:
+                self.logger.warning(
+                    "Repaired loaded history tool pairs: synthesized_results={} dropped_orphans={}",
+                    repair_stats["synthesized_results"],
+                    repair_stats["dropped_orphans"],
+                )
+        for entry in entries:
+            self._append_to_memory(entry, persist=False)
+        self.param.trigger("history")
+        return repair_stats
+
     def _append_to_memory(self, entry: HistoryEntry, persist: bool = True):
-        if entry.raw_token_count > self.history_token_limit:
+        history_limit = self._effective_history_limit()
+        if entry.raw_token_count > history_limit:
             if self.logger:
                 self.logger.warning(
                     "History entry token count ({}) exceeds history_token_limit ({}); keeping entry.",
                     entry.raw_token_count,
-                    self.history_token_limit,
+                    history_limit,
                 )
 
         starts_turn = _is_user_message(entry.payload)
@@ -207,7 +319,7 @@ class HistoryHandlerModel(Model):
         entry.turn = self._turn
 
         deleted_entries: List[HistoryEntry] = []
-        while self.history and self.history_token_count + entry.raw_token_count > self.history_token_limit:
+        while self.history and self.history_token_count + entry.raw_token_count > history_limit:
             popped = self.history.popleft()
             self.history_token_count -= popped.raw_token_count
             deleted_entries.append(popped)
@@ -219,7 +331,7 @@ class HistoryHandlerModel(Model):
         if starts_turn:
             self._move_window_start()
 
-        if persist and self._history_store is not None:
+        if persist and self._history_store is not None and not self._managed_by_flow:
             for deleted in deleted_entries:
                 if not _lives_for_turn(deleted.payload):
                     self._pending_delete_ids.append(deleted.entry_id)
@@ -319,7 +431,7 @@ class HistoryHandlerModel(Model):
         entry_index: int,
         remaining_budget: Optional[int],
     ) -> tuple[Any, int]:
-        interval = resolve_tier_interval(token_distance, self._tier_intervals)
+        interval = resolve_tier_interval(token_distance, self._effective_tier_intervals())
         ctx = ProjectionContext(
             tier_start=interval.start,
             tier_end=interval.end,
@@ -335,7 +447,8 @@ class HistoryHandlerModel(Model):
         return projected, payload_token_count(projected, self.tokenizer_model)
 
     def _select_context_entries(self) -> List[tuple[HistoryEntry, Any]]:
-        if not self.history or self.context_token_limit <= 0:
+        context_limit = self._effective_context_limit()
+        if not self.history or context_limit <= 0:
             return []
         if self.trim_to_fraction is not None:
             return self._select_fixed_start_window()
@@ -346,14 +459,14 @@ class HistoryHandlerModel(Model):
 
         for entry_index, entry in enumerate(self._entries_newest_first()):
             distance = cumulative_distance
-            remaining = self.context_token_limit - projected_total
+            remaining = context_limit - projected_total
             projected, projected_tokens = self._project_entry(
                 entry, distance, entry_index, remaining
             )
 
-            if selected and projected_total + projected_tokens > self.context_token_limit:
+            if selected and projected_total + projected_tokens > context_limit:
                 break
-            if not selected and projected_tokens > self.context_token_limit:
+            if not selected and projected_tokens > context_limit:
                 selected.append((entry, projected))
                 break
 
@@ -366,11 +479,12 @@ class HistoryHandlerModel(Model):
 
     def _project_newest_first(self, entries: List[HistoryEntry]) -> List[tuple[HistoryEntry, Any, int]]:
         """(entry, projection, projected tokens) for ``entries``, newest first."""
+        context_limit = self._effective_context_limit()
         projected_entries = []
         cumulative_distance = 0
         projected_total = 0
         for entry_index, entry in enumerate(reversed(entries)):
-            remaining = self.context_token_limit - projected_total
+            remaining = context_limit - projected_total
             projected, projected_tokens = self._project_entry(
                 entry, cumulative_distance, entry_index, remaining
             )
@@ -380,17 +494,36 @@ class HistoryHandlerModel(Model):
         return projected_entries
 
     def _select_fixed_start_window(self) -> List[tuple[HistoryEntry, Any]]:
-        """Everything from the window's fixed start; only a new turn moves it."""
+        """Everything from the window's fixed start; a tighter per-run limit slices without mutating it."""
         window = [entry for entry in self.history if entry.seq >= self._window_start_seq]
-        return [(entry, projected) for entry, projected, _ in reversed(self._project_newest_first(window))]
+        projected = self._project_newest_first(window)
+        context_limit = self._effective_context_limit()
+        if context_limit < self.context_token_limit and sum(t for _, _, t in projected) > context_limit:
+            kept = 0
+            total = 0
+            for _, _, tokens in projected:
+                if kept and total + tokens > context_limit:
+                    break
+                kept += 1
+                total += tokens
+            start = len(window) - kept
+            user_start = next(
+                (i for i in range(start, len(window)) if _is_user_message(window[i].payload)),
+                None,
+            )
+            if user_start is not None:
+                start = user_start
+            window = window[start:]
+            projected = self._project_newest_first(window)
+        return [(entry, proj) for entry, proj, _ in reversed(projected)]
 
     def _move_window_start(self):
         """
-        At a turn's start, cut a window that has outgrown the limit.
+        At a turn's start, cut a window that has outgrown the base limit.
 
-        The new start keeps the newest entries that fit in ``trim_to_fraction`` of
-        the limit, then moves to a user message, forward if there is one and back
-        otherwise, so the window never opens on a tool result whose call was cut off.
+        Per-run ``RunShape.history_tokens`` tighter than ``context_token_limit``
+        is applied read-only in ``_select_fixed_start_window`` so it never
+        permanently drops history for later runs.
         """
         if self.trim_to_fraction is None or self.context_token_limit <= 0:
             return
