@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import json
 import time
 from typing import AsyncIterator
 
@@ -7,10 +8,10 @@ from loguru import logger
 import param
 
 from pyllments.base.model_base import Model
+from pyllments.common.token_estimate import estimate_tokens
 from pyllments.runtime.loop_registry import LoopRegistry
 from pyllments.payloads.message.stream_events import MessageStreamEvent
-from pyllments.payloads.message.usage import normalize_usage
-# from pyllments.common.tokenizers import get_token_len
+from pyllments.payloads.message.usage import Usage, UsageLine, normalize_usage, usage_from_counts
 
 
 class MessageModel(Model):
@@ -71,14 +72,37 @@ class MessageModel(Model):
         doc="For role 'tool': the name of the tool that produced the content",
     )
 
-    usage = param.Dict(
+    usage = param.Parameter(
         default=None,
         allow_None=True,
         doc=(
-            "Token usage of this reply, set by the backend as it finishes: input_tokens "
-            "(the whole prompt), cached_input_tokens, cache_write_tokens, output_tokens. "
-            "None when the provider reported none."
+            "Token usage of this reply as a Usage record (non-overlapping UsageLines), "
+            "set by the backend as the stream begins and finishes. None when none was reported."
         ),
+    )
+
+    tokens = param.Integer(
+        default=None,
+        allow_None=True,
+        bounds=(0, None),
+        doc=(
+            "Token size of this payload when sent to a model. Set when the payload is "
+            "finished: provider output_tokens ('reported') for a reply with reported "
+            "usage, otherwise from the model-agnostic estimator ('estimated')."
+        ),
+    )
+
+    tokens_source = param.Selector(
+        default=None,
+        allow_None=True,
+        objects=[None, "estimated", "reported"],
+        doc="Where tokens came from: 'reported' (provider output count) or 'estimated'.",
+    )
+
+    model_name = param.String(
+        default=None,
+        allow_None=True,
+        doc="Provider-prefixed model identifier that produced this reply, if any.",
     )
 
     reasoning = param.Dict(
@@ -120,6 +144,9 @@ class MessageModel(Model):
     strict_params = True
 
     def __init__(self, **params):
+        raw_usage = params.get("usage")
+        if raw_usage is not None and not isinstance(raw_usage, Usage):
+            params["usage"] = normalize_usage(raw_usage, item=params.get("model_name") or "")
         super().__init__(**params)
         if params.get('loop', None) is None:
             params['loop'] = LoopRegistry.get_loop()
@@ -129,6 +156,12 @@ class MessageModel(Model):
         self._stream_task = None
         self._active_stream_source = None
         self._stream_lock = None
+        self._usage_item: str | None = self.model_name
+        self._request_input_tokens: int | None = None
+        self._stream_received: bool = False
+
+        if self.tokens is None and self.mode == 'atomic' and self.message_coroutine is None:
+            self._set_finished_tokens()
 
     async def _resolve_stream_source(self):
         """Normalize message_coroutine to an async iterator."""
@@ -202,13 +235,67 @@ class MessageModel(Model):
     @property
     def cache_share(self) -> float | None:
         """Share of the prompt read from the provider's cache, or None without usage."""
-        usage = self.usage or {}
-        total = usage.get('input_tokens') or 0
-        return (usage.get('cached_input_tokens') or 0) / total if total else None
+        usage = self.usage
+        if usage is None or not usage.input_tokens:
+            return None
+        return usage.cached_input_tokens / usage.input_tokens
+
+    def _estimate_own_tokens(self) -> int:
+        parts: list[str] = []
+        if self.content:
+            parts.append(self.content)
+        if self.tool_calls:
+            parts.append(json.dumps(self.tool_calls))
+        if isinstance(self.reasoning, dict):
+            if self.reasoning.get("provider") == "anthropic":
+                for block in self.reasoning.get("content") or []:
+                    if isinstance(block, dict) and block.get("type") == "thinking" and block.get("thinking"):
+                        parts.append(str(block["thinking"]))
+        return estimate_tokens("\n".join(parts)) if parts else 0
+
+    def _set_finished_tokens(self) -> None:
+        usage = self.usage
+        has_reported_output = (
+            usage is not None
+            and usage.output_tokens > 0
+            and not any(line.cls == "output" and line.source == "estimated" for line in usage.lines)
+        )
+        if has_reported_output:
+            self.tokens = usage.output_tokens
+            self.tokens_source = "reported"
+        else:
+            self.tokens = self._estimate_own_tokens()
+            self.tokens_source = "estimated"
+
+    def _finalize_partial_usage(self) -> None:
+        """Preserve any input usage already received and estimate output on early stop/error."""
+        est_out = self._estimate_own_tokens()
+        if self.usage is not None:
+            if not self.usage.has_class("output") and est_out > 0:
+                self.usage = self.usage.with_line(
+                    UsageLine(
+                        item=self.usage.item or self._usage_item or "",
+                        cls="output",
+                        quantity=est_out,
+                        source="estimated",
+                    )
+                )
+            return
+        if self._stream_received and self._usage_item:
+            est_in = self._request_input_tokens or 0
+            partial = usage_from_counts(
+                item=self._usage_item,
+                uncached_input=est_in,
+                output=est_out,
+                source="estimated",
+            )
+            if partial is not None:
+                self.usage = partial
 
     def _take_reply_extras(self, source) -> None:
         """Keep the usage and provider record a backend attached to a chunk or response."""
-        usage = normalize_usage(getattr(source, 'usage', None))
+        raw_usage = getattr(source, 'usage', None)
+        usage = normalize_usage(raw_usage, item=self._usage_item or self.model_name or "")
         if usage is not None:
             self.usage = usage
         reasoning = getattr(source, 'reasoning', None)
@@ -235,13 +322,14 @@ class MessageModel(Model):
             raise ValueError("Cannot iterate events: Mode is not set to 'stream'")
 
         if self.cancelled:
-            yield MessageStreamEvent(type='cancelled')
+            yield MessageStreamEvent(type='cancelled', usage=self.usage)
             return
 
         if self.streamed:
             yield MessageStreamEvent(
                 type='done',
                 tool_calls=list(self.tool_calls) if self.tool_calls else None,
+                usage=self.usage,
             )
             return
 
@@ -251,11 +339,12 @@ class MessageModel(Model):
         async with self._stream_lock:
             if self.streamed or self.cancelled:
                 if self.cancelled:
-                    yield MessageStreamEvent(type='cancelled')
+                    yield MessageStreamEvent(type='cancelled', usage=self.usage)
                 else:
                     yield MessageStreamEvent(
                         type='done',
                         tool_calls=list(self.tool_calls) if self.tool_calls else None,
+                        usage=self.usage,
                     )
                 return
 
@@ -268,14 +357,18 @@ class MessageModel(Model):
                 stream_source = await self._resolve_stream_source()
                 async for chunk in stream_source:
                     if self.cancelled:
-                        yield MessageStreamEvent(type='cancelled')
+                        buffer = self._flush_content_buffer(buffer)
+                        self._finalize_partial_usage()
+                        self._set_finished_tokens()
+                        yield MessageStreamEvent(type='cancelled', usage=self.usage)
                         break
 
                     self._take_reply_extras(chunk)
                     choices = getattr(chunk, 'choices', None)
                     if not choices:
-                        # A closing chunk may carry only usage or the provider record.
+                        # A closing or message_start chunk may carry only usage or the provider record.
                         continue
+                    self._stream_received = True
                     delta = choices[0].delta
                     if delta.content:
                         buffer += delta.content
@@ -297,10 +390,12 @@ class MessageModel(Model):
 
                 if not self.cancelled:
                     buffer = self._flush_content_buffer(buffer)
+                    self._set_finished_tokens()
                     if self.tool_calls:
                         yield MessageStreamEvent(
                             type='tool_calls_complete',
                             tool_calls=[dict(tc) for tc in self.tool_calls],
+                            usage=self.usage,
                         )
                     logger.debug("Completed message stream")
                     self.streamed = True
@@ -308,18 +403,27 @@ class MessageModel(Model):
                     yield MessageStreamEvent(
                         type='done',
                         tool_calls=list(self.tool_calls) if self.tool_calls else None,
+                        usage=self.usage,
                     )
                 else:
                     buffer = self._flush_content_buffer(buffer)
+                    self._finalize_partial_usage()
+                    self._set_finished_tokens()
                     self.ready = True
             except asyncio.CancelledError:
+                buffer = self._flush_content_buffer(buffer)
+                self._finalize_partial_usage()
+                self._set_finished_tokens()
                 self.cancelled = True
                 self.ready = True
-                yield MessageStreamEvent(type='cancelled')
+                yield MessageStreamEvent(type='cancelled', usage=self.usage)
                 raise
             except Exception as exc:
+                buffer = self._flush_content_buffer(buffer)
+                self._finalize_partial_usage()
+                self._set_finished_tokens()
                 self.ready = True
-                yield MessageStreamEvent(type='error', error=str(exc), raw=exc)
+                yield MessageStreamEvent(type='error', error=str(exc), raw=exc, usage=self.usage)
                 raise
             finally:
                 await self._close_stream_source()
@@ -398,6 +502,7 @@ class MessageModel(Model):
                         for tc in message.tool_calls
                     ]
                 self.message_coroutine = None
+                self._set_finished_tokens()
                 self.ready = True
             return self.content
         elif self.mode == 'stream':

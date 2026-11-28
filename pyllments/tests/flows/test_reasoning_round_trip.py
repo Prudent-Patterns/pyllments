@@ -126,11 +126,15 @@ async def test_the_second_request_sends_round_one_back_as_anthropic_returned_it(
     ]
 
     first_reply, second_reply = replies.received_payloads
-    assert first_reply.model.usage["output_tokens"] == 20
+    assert first_reply.model.usage is not None
+    assert first_reply.model.usage.output_tokens == 20
     assert second_reply.model.content == "Prednisone is on your list."
-    assert second_reply.model.usage == {
-        "input_tokens": 52, "cached_input_tokens": 40, "cache_write_tokens": 0, "output_tokens": 8,
-    }
+    assert second_reply.model.usage is not None
+    assert second_reply.model.usage.input_tokens == 52
+    assert second_reply.model.usage.uncached_input_tokens == 12
+    assert second_reply.model.usage.cached_input_tokens == 40
+    assert second_reply.model.usage.cache_write_tokens == 0
+    assert second_reply.model.usage.output_tokens == 8
 
 
 @pytest.mark.asyncio

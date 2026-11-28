@@ -159,11 +159,17 @@ class LLMChatElement(Element):
         and the context builder both process one arrival at a time.
         """
         model = response.model
-        if model.mode == 'atomic':
-            if model.message_coroutine is not None:
-                await model.aget_message()
-        elif model.mode == 'stream':
-            await model.await_ready()
+        try:
+            if model.mode == 'atomic':
+                if model.message_coroutine is not None:
+                    await model.aget_message()
+            elif model.mode == 'stream':
+                await model.await_ready()
+        except Exception as exc:
+            logger.debug(f"Skipping proposed tool-use emission after reply failure: {exc}")
+            return
+        if model.cancelled:
+            return
         payload = proposed_tool_use_from_message(response)
         if payload is None:
             return

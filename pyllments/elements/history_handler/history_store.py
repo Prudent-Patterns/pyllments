@@ -56,23 +56,40 @@ def _serialize_message(payload: MessagePayload) -> dict:
         data["tool_call_id"] = model.tool_call_id
     if model.tool_name:
         data["tool_name"] = model.tool_name
+    if model.tokens is not None:
+        data["tokens"] = int(model.tokens)
+    if model.tokens_source is not None:
+        data["tokens_source"] = model.tokens_source
+    if model.usage is not None:
+        data["usage"] = model.usage.to_dict()
+    if model.model_name is not None:
+        data["model_name"] = model.model_name
     return data
 
 
 def _deserialize_message(data: dict) -> MessagePayload:
-    return MessagePayload(
-        role=data["role"],
-        content=data["content"],
-        mode=data.get("mode", "atomic"),
-        timestamp=data["timestamp"],
-        tool_calls=list(data.get("tool_calls") or []),
-        tool_call_id=data.get("tool_call_id"),
-        tool_name=data.get("tool_name"),
-    )
+    kwargs: dict[str, Any] = {
+        "role": data["role"],
+        "content": data["content"],
+        "mode": data.get("mode", "atomic"),
+        "timestamp": data["timestamp"],
+        "tool_calls": list(data.get("tool_calls") or []),
+        "tool_call_id": data.get("tool_call_id"),
+        "tool_name": data.get("tool_name"),
+    }
+    if data.get("tokens") is not None:
+        kwargs["tokens"] = int(data["tokens"])
+    if data.get("tokens_source") is not None:
+        kwargs["tokens_source"] = data["tokens_source"]
+    if data.get("usage") is not None:
+        kwargs["usage"] = data["usage"]
+    if data.get("model_name") is not None:
+        kwargs["model_name"] = data["model_name"]
+    return MessagePayload(**kwargs)
 
 
 def _serialize_tool_use(payload: ToolUsePayload) -> dict:
-    return {
+    data = {
         "flow_id": payload.model.flow_id,
         "flow_version": payload.model.flow_version,
         "executor_element_name": payload.model.executor_element_name,
@@ -82,19 +99,29 @@ def _serialize_tool_use(payload: ToolUsePayload) -> dict:
         "timestamp": payload.model.timestamp,
         "updated_at": payload.model.updated_at,
     }
+    if payload.model.tokens is not None:
+        data["tokens"] = int(payload.model.tokens)
+    if payload.model.tokens_source is not None:
+        data["tokens_source"] = payload.model.tokens_source
+    return data
 
 
 def _deserialize_tool_use(data: dict) -> ToolUsePayload:
-    return ToolUsePayload(
-        flow_id=data.get("flow_id"),
-        flow_version=data.get("flow_version"),
-        executor_element_name=data.get("executor_element_name"),
-        status=data.get("status", "pending"),
-        tool_calls=data.get("tool_calls", []),
-        metadata=data.get("metadata", {}),
-        timestamp=data.get("timestamp"),
-        updated_at=data.get("updated_at"),
-    )
+    kwargs: dict[str, Any] = {
+        "flow_id": data.get("flow_id"),
+        "flow_version": data.get("flow_version"),
+        "executor_element_name": data.get("executor_element_name"),
+        "status": data.get("status", "pending"),
+        "tool_calls": data.get("tool_calls", []),
+        "metadata": data.get("metadata", {}),
+        "timestamp": data.get("timestamp"),
+        "updated_at": data.get("updated_at"),
+    }
+    if data.get("tokens") is not None:
+        kwargs["tokens"] = int(data["tokens"])
+    if data.get("tokens_source") is not None:
+        kwargs["tokens_source"] = data["tokens_source"]
+    return ToolUsePayload(**kwargs)
 
 
 register_payload_serializer(MessagePayload, _serialize_message, _deserialize_message)
@@ -106,11 +133,22 @@ register_payload_serializer(
 
 
 def _serialize_structured(payload: StructuredPayload) -> dict:
-    return {"data": payload.model.data}
+    data: dict[str, Any] = {"data": payload.model.data}
+    if payload.model.tokens is not None:
+        data["tokens"] = int(payload.model.tokens)
+    if payload.model.tokens_source is not None:
+        data["tokens_source"] = payload.model.tokens_source
+    return data
 
 
 def _deserialize_structured(data: dict) -> StructuredPayload:
-    return StructuredPayload(data=data.get("data", data))
+    kwargs: dict[str, Any] = {"data": data.get("data", data)}
+    if isinstance(data, dict):
+        if data.get("tokens") is not None:
+            kwargs["tokens"] = int(data["tokens"])
+        if data.get("tokens_source") is not None:
+            kwargs["tokens_source"] = data["tokens_source"]
+    return StructuredPayload(**kwargs)
 
 
 register_payload_serializer(

@@ -8,6 +8,7 @@ import jinja2
 import param
 
 from pyllments.base.model_base import Model
+from pyllments.common.token_estimate import estimate_tokens
 
 TERMINAL_STATUSES = frozenset({"succeeded", "failed", "denied", "cancelled", "orphaned_completed"})
 NON_EXECUTABLE_STATUSES = TERMINAL_STATUSES | frozenset(
@@ -77,6 +78,18 @@ class ToolUseModel(Model):
     _content = param.String(default="", doc="Rendered model-facing content string")
     template = param.ClassSelector(default=None, class_=jinja2.Template)
     completed = param.Boolean(default=False, doc="True when all tool calls are terminal")
+    tokens = param.Integer(
+        default=None,
+        allow_None=True,
+        bounds=(0, None),
+        doc="Estimated token size of this payload's model-facing results once finished.",
+    )
+    tokens_source = param.Selector(
+        default=None,
+        allow_None=True,
+        objects=[None, "estimated", "reported"],
+        doc="Where tokens came from ('estimated' or 'reported').",
+    )
 
     strict_params = True
 
@@ -88,7 +101,7 @@ class ToolUseModel(Model):
         if self.updated_at is None:
             self.updated_at = self.timestamp
         self.set_template()
-        self._refresh_aggregate_status()
+        self._refresh_aggregate_status(preserve_tokens=self.tokens is not None)
 
     @property
     def content(self) -> str:
@@ -105,12 +118,26 @@ class ToolUseModel(Model):
     def set_template(self):
         self.template = _RESULTS_TEMPLATE
 
+    def _estimate_own_tokens(self) -> int:
+        from pyllments.payloads.tool_use.tool_messages import tool_result_text
+
+        finished = [
+            record for record in self.tool_calls if record.get("status") in TERMINAL_STATUSES
+        ]
+        if not finished:
+            return 0
+        if all(record.get("tool_call_id") for record in finished):
+            text = "\n".join(tool_result_text(record) for record in finished)
+        else:
+            text = self.content
+        return estimate_tokens(text) if text else 0
+
     def _touch(self):
         self.updated_at = time.time()
         self._content = ""
-        self._refresh_aggregate_status()
+        self._refresh_aggregate_status(preserve_tokens=False)
 
-    def _refresh_aggregate_status(self):
+    def _refresh_aggregate_status(self, *, preserve_tokens: bool = False):
         records = list(self.tool_calls or [])
         if not records:
             self.status = "pending"
@@ -121,6 +148,9 @@ class ToolUseModel(Model):
         if statuses <= TERMINAL_STATUSES:
             self.status = "completed"
             self.completed = True
+            if not preserve_tokens or self.tokens is None:
+                self.tokens = self._estimate_own_tokens()
+                self.tokens_source = "estimated"
             return
 
         self.completed = False

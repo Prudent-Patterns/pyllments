@@ -34,11 +34,34 @@ class TurnHandle:
         self._gateway = gateway
         self._gateway_model = gateway.model
 
-    def _terminal_event(self) -> MessageStreamEvent:
+    def _turn_usage(self):
         state = self._gateway_model.get_turn_state(self.turn_id)
+        return state.turn_usage() if state is not None else None
+
+    def _last_round_usage(self):
+        state = self._gateway_model.get_turn_state(self.turn_id)
+        if state is not None and state.assistant_messages:
+            return state.assistant_messages[-1].model.usage
+        return None
+
+    def _terminal_event(self, *, round_index: int | None = None) -> MessageStreamEvent:
+        state = self._gateway_model.get_turn_state(self.turn_id)
+        turn_usage = state.turn_usage() if state is not None else None
+        last_usage = self._last_round_usage()
         if state is not None and state.error:
-            return MessageStreamEvent(type='error', error=state.error)
-        return MessageStreamEvent(type='cancelled')
+            return MessageStreamEvent(
+                type='error',
+                error=state.error,
+                usage=last_usage,
+                turn_usage=turn_usage,
+                round_index=round_index,
+            )
+        return MessageStreamEvent(
+            type='cancelled',
+            usage=last_usage,
+            turn_usage=turn_usage,
+            round_index=round_index,
+        )
 
     async def _round_events(self, assistant: MessagePayload) -> AsyncIterator[MessageStreamEvent]:
         """A reply's events, with its tool calls as one ``tool_calls_complete``."""
@@ -49,7 +72,9 @@ class TurnHandle:
                 yield MessageStreamEvent(type='token', content_delta=model.content)
             if model.tool_calls:
                 yield MessageStreamEvent(
-                    type='tool_calls_complete', tool_calls=[dict(tc) for tc in model.tool_calls]
+                    type='tool_calls_complete',
+                    tool_calls=[dict(tc) for tc in model.tool_calls],
+                    usage=model.usage,
                 )
             return
         async for event in model.aiter_events():
@@ -62,17 +87,19 @@ class TurnHandle:
         Yield the turn's events across every round.
 
         ``done`` arrives once, when the turn ends. A cancelled turn yields
-        ``cancelled``; a failed one (round budget) yields ``error``.
+        ``cancelled``; a failed one yields ``error``. Every ``tool_calls_complete``
+        carries that round's ``usage``; every terminal event carries both the final
+        round's ``usage`` and the whole turn's ``turn_usage``.
         """
         model = self._gateway_model
         round_index = 0
         while True:
             if model.is_turn_cancelled(self.turn_id):
-                yield self._terminal_event()
+                yield self._terminal_event(round_index=round_index)
                 return
             assistant = await model.wait_for_round(self.turn_id, round_index)
             if assistant is None:
-                yield self._terminal_event()
+                yield self._terminal_event(round_index=round_index)
                 return
 
             called_tools: list[dict] | None = None
@@ -80,23 +107,49 @@ class TurnHandle:
                 async for event in self._round_events(assistant):
                     if model.is_turn_cancelled(self.turn_id):
                         assistant.model.cancel()
-                        yield self._terminal_event()
+                        yield self._terminal_event(round_index=round_index)
                         return
                     if event.type == 'tool_calls_complete' and event.tool_calls:
                         called_tools = event.tool_calls
                         await self._gateway.emit_tool_event(self.turn_id, event.tool_calls)
+                        yield MessageStreamEvent(
+                            type='tool_calls_complete',
+                            tool_calls=event.tool_calls,
+                            usage=event.usage or assistant.model.usage,
+                            round_index=round_index,
+                        )
+                        continue
                     if event.type == 'error':
                         # The provider failed mid-reply: the turn ends here, as data.
                         model.fail_turn(self.turn_id, str(event.error or 'provider_error'))
-                        yield event
+                        yield MessageStreamEvent(
+                            type='error',
+                            error=event.error,
+                            raw=event.raw,
+                            usage=event.usage or assistant.model.usage,
+                            turn_usage=self._turn_usage(),
+                            round_index=round_index,
+                        )
+                        return
+                    if event.type == 'cancelled':
+                        yield MessageStreamEvent(
+                            type='cancelled',
+                            usage=event.usage or assistant.model.usage,
+                            turn_usage=self._turn_usage(),
+                            round_index=round_index,
+                        )
                         return
                     yield event
-                    if event.type == 'cancelled':
-                        return
             except Exception as exc:
                 if not model.is_turn_cancelled(self.turn_id):
                     model.fail_turn(self.turn_id, str(exc))
-                yield MessageStreamEvent(type='error', error=str(exc))
+                yield MessageStreamEvent(
+                    type='error',
+                    error=str(exc),
+                    usage=assistant.model.usage,
+                    turn_usage=self._turn_usage(),
+                    round_index=round_index,
+                )
                 return
             if assistant.model.tool_calls and called_tools is None:
                 # A reply read before (e.g. final_message after stream) reports its
@@ -105,17 +158,24 @@ class TurnHandle:
 
             if not called_tools or not self._gateway.tools_wired:
                 model.complete_turn(self.turn_id)
-                yield MessageStreamEvent(type='done', tool_calls=called_tools)
+                yield MessageStreamEvent(
+                    type='done',
+                    tool_calls=called_tools,
+                    usage=assistant.model.usage,
+                    turn_usage=self._turn_usage(),
+                    round_index=round_index,
+                )
                 return
 
             results = await model.wait_for_tool_results(self.turn_id, round_index)
             if results is None:
-                yield self._terminal_event()
+                yield self._terminal_event(round_index=round_index)
                 return
             yield MessageStreamEvent(
                 type='tool_results',
                 tool_results=[dict(record) for record in results.model.tool_calls],
                 raw=results,
+                round_index=round_index,
             )
             round_index += 1
 
@@ -133,5 +193,5 @@ class TurnHandle:
         return state.assistant_message
 
     def cancel(self) -> None:
-        """Cancel this turn and stop provider token generation when possible."""
-        self._gateway_model.cancel_turn(self.turn_id)
+        """Cancel this turn, stop provider streaming, and abort running tool work."""
+        self._gateway.cancel(self.turn_id)

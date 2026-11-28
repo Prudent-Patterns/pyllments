@@ -12,17 +12,30 @@ from pyllments.payloads.message.openai_responses import (
     to_responses_tool_choice,
     to_responses_tools,
 )
-from pyllments.payloads.message.usage import usage_record
+from pyllments.payloads.message.usage import Usage, usage_from_counts
 
 
-def _usage(raw: dict[str, Any]) -> dict[str, int]:
-    """Responses usage as a usage record; its input_tokens already includes the cached part."""
-    details = raw.get("input_tokens_details") or {}
-    return usage_record(
-        input_tokens=raw.get("input_tokens"),
-        cached_input_tokens=details.get("cached_tokens"),
-        cache_write_tokens=details.get("cache_write_tokens", raw.get("cache_write_tokens")),
-        output_tokens=raw.get("output_tokens"),
+def _usage(raw: dict[str, Any], *, item: str = "") -> Usage | None:
+    """Responses usage as non-overlapping lines; its input_tokens includes cached tokens."""
+    if not raw:
+        return None
+    whole_input = int(raw.get("input_tokens") or 0)
+    in_details = raw.get("input_tokens_details") or {}
+    cache_read = int(in_details.get("cached_tokens") or 0)
+    cache_write = int(
+        in_details.get("cache_write_tokens", raw.get("cache_write_tokens")) or 0
+    )
+    uncached = max(whole_input - cache_read - cache_write, 0)
+    out_details = raw.get("output_tokens_details") or {}
+    reasoning = int(out_details.get("reasoning_tokens") or 0)
+    return usage_from_counts(
+        item=item,
+        uncached_input=uncached,
+        cache_read=cache_read,
+        cache_write=cache_write,
+        output=raw.get("output_tokens") or 0,
+        reasoning=reasoning,
+        source="reported",
     )
 
 
@@ -41,29 +54,29 @@ def _output_text(item: dict[str, Any]) -> str:
     ) if item.get("type") == "message" else ""
 
 
-def _completion(response: dict[str, Any]) -> dict[str, Any]:
+def _completion(response: dict[str, Any], *, item: str = "") -> dict[str, Any]:
     """A non-streamed Responses result in the chat-completions shape MessageModel reads."""
     if response.get("status") == "failed":
         raise ValueError(f"OpenAI response failed: {response.get('error')}")
     output = response.get("output") or []
     tool_calls = [
         {
-            "id": item.get("call_id"),
+            "id": item_obj.get("call_id"),
             "type": "function",
-            "function": {"name": item.get("name"), "arguments": item.get("arguments") or ""},
+            "function": {"name": item_obj.get("name"), "arguments": item_obj.get("arguments") or ""},
         }
-        for item in output
-        if item.get("type") == "function_call"
+        for item_obj in output
+        if item_obj.get("type") == "function_call"
     ]
     return {
         "choices": [{
             "message": {
                 "role": "assistant",
-                "content": "".join(_output_text(item) for item in output),
+                "content": "".join(_output_text(item_obj) for item_obj in output),
                 "tool_calls": tool_calls,
             }
         }],
-        "usage": _usage(response.get("usage") or {}),
+        "usage": _usage(response.get("usage") or {}, item=item),
         "reasoning": _reasoning(output),
     }
 
@@ -71,7 +84,8 @@ def _completion(response: dict[str, Any]) -> dict[str, Any]:
 class _StreamDecoder:
     """Responses stream events as chat-completions chunks."""
 
-    def __init__(self):
+    def __init__(self, *, item: str = ""):
+        self.item = item
         self.tool_index: dict[str, int] = {}
         self.response: dict[str, Any] | None = None
 
@@ -110,7 +124,7 @@ class _StreamDecoder:
         response = self.response or {}
         return {
             "choices": [],
-            "usage": _usage(response.get("usage") or {}),
+            "usage": _usage(response.get("usage") or {}, item=self.item),
             "reasoning": _reasoning(response.get("output") or []),
         }
 
@@ -202,14 +216,17 @@ class OpenAIChatModel(HttpChatModel):
         url, headers = self._request_target()
         return url, headers, body
 
+    def _item(self) -> str:
+        return self.model_name if "/" in self.model_name else f"openai/{self.model_name}"
+
     async def _atomic_response(self, url: str, headers: dict[str, str], body: dict[str, Any]):
         response = await self._http_post(url, headers, body, stream=False)
-        return wrap_json(_completion(response))
+        return wrap_json(_completion(response, item=self._item()))
 
     async def _stream_events(self, url: str, headers: dict[str, str], body: dict[str, Any]):
         events = await self._http_post(url, headers, body, stream=True)
-        decoder = _StreamDecoder()
-        async for event in events:
+        decoder = _StreamDecoder(item=self._item())
+        async for event in self._iter_with_idle_timeout(events):
             chunk = decoder.decode(event)
             if chunk is not None:
                 yield wrap_json(chunk)
@@ -217,18 +234,25 @@ class OpenAIChatModel(HttpChatModel):
 
     def generate_response(self, messages: list[MessagePayload]) -> MessagePayload:
         """Send the conversation to OpenAI; the reply as a MessagePayload."""
+        item = self._item()
         if self.output_mode == "atomic":
             url, headers, body = self._request(messages, stream=False)
             return MessagePayload(
                 role="assistant",
                 message_coroutine=self._atomic_response(url, headers, body),
                 mode="atomic",
+                model_name=item,
             )
         if self.output_mode == "stream":
             url, headers, body = self._request(messages, stream=True)
-            return MessagePayload(
+            reply = MessagePayload(
                 role="assistant",
                 message_coroutine=self._stream_events(url, headers, body),
                 mode="stream",
+                model_name=item,
             )
+            reply.model._request_input_tokens = sum(
+                int(getattr(msg.model, "tokens", 0) or 0) for msg in messages
+            )
+            return reply
         raise ValueError(f"Invalid output mode: {self.output_mode}")

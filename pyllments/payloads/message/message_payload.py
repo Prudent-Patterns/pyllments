@@ -27,6 +27,9 @@ class MessagePayload(Payload):
             tool_name=model.tool_name,
             timestamp=model.timestamp,
             usage=model.usage,
+            tokens=model.tokens,
+            tokens_source=model.tokens_source,
+            model_name=model.model_name,
             lifetime=model.lifetime,
             mode='atomic',
         )

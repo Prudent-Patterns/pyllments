@@ -4,9 +4,12 @@ from .history_projection import (
     HistoryEntry,
     ProjectionContext,
     abridge_tool_use,
+    check_tool_pairs,
     default_projection_tiers,
     keep_full,
     normalize_projection_tiers,
+    prompt_size,
+    repair_tool_pairs,
     stub_tool_use,
 )
 from .history_store import (
@@ -23,9 +26,12 @@ __all__ = [
     "ProjectionContext",
     "SQLiteHistoryStore",
     "abridge_tool_use",
+    "check_tool_pairs",
     "default_projection_tiers",
     "keep_full",
     "normalize_projection_tiers",
+    "prompt_size",
     "register_payload_serializer",
+    "repair_tool_pairs",
     "stub_tool_use",
 ]

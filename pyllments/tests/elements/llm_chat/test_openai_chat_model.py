@@ -108,9 +108,13 @@ async def test_stream_assembles_tool_calls_and_keeps_reasoning_for_replay(monkey
     }]
     assert reply.model.reasoning["provider"] == "openai"
     assert [item["type"] for item in reply.model.reasoning["items"]] == ["reasoning", "function_call"]
-    assert reply.model.usage == {
-        "input_tokens": 1000, "cached_input_tokens": 900, "cache_write_tokens": 0, "output_tokens": 30,
-    }
+    assert reply.model.usage is not None
+    assert reply.model.usage.input_tokens == 1000
+    assert reply.model.usage.uncached_input_tokens == 100
+    assert reply.model.usage.cached_input_tokens == 900
+    assert reply.model.usage.cache_write_tokens == 0
+    assert reply.model.usage.output_tokens == 30
+    assert reply.model.usage.item == "openai/gpt-5.5"
 
 
 @pytest.mark.asyncio
@@ -127,7 +131,8 @@ async def test_stream_yields_text(monkeypatch):
 
     assert tokens == ["Hel", "lo"]
     assert reply.model.reasoning is None
-    assert reply.model.usage["output_tokens"] == 2
+    assert reply.model.usage is not None
+    assert reply.model.usage.output_tokens == 2
 
 
 def test_a_reply_with_openai_reasoning_goes_back_as_openai_returned_it():
@@ -176,4 +181,5 @@ async def test_atomic_reply_reads_output_items(monkeypatch):
 
     assert await reply.model.aget_message() == "Hello."
     assert calls[0]["stream"] is False
-    assert reply.model.usage["input_tokens"] == 12
+    assert reply.model.usage is not None
+    assert reply.model.usage.input_tokens == 12

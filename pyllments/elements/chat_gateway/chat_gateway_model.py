@@ -8,6 +8,7 @@ import param
 
 from pyllments.base.model_base import Model
 from pyllments.common.jinja_cache import strict_template
+from pyllments.payloads.message.usage import TurnUsage
 
 if TYPE_CHECKING:
     from pyllments.payloads import MessagePayload, ToolUsePayload
@@ -60,6 +61,10 @@ class TurnState:
 
     def notify(self) -> None:
         self.changed.set()
+
+    def turn_usage(self) -> TurnUsage:
+        rounds = [msg.model.usage for msg in self.assistant_messages]
+        return TurnUsage.from_rounds(rounds, request_count=len(self.assistant_messages))
 
 
 @dataclass
@@ -270,7 +275,9 @@ class ChatGatewayModel(Model):
             return self._pending_turn_ids[-1]
         return None
 
-    def claim_reply_emission(self, turn_id: str, round_index: int) -> MessagePayload | None:
+    def claim_reply_emission(
+        self, turn_id: str, round_index: int, *, allow_cancelled: bool = False
+    ) -> MessagePayload | None:
         """
         The reply to emit as finished for a round, once; None if already claimed.
 
@@ -279,7 +286,9 @@ class ChatGatewayModel(Model):
         first emits; the other finds nothing to do.
         """
         state = self._turn_states.get(turn_id)
-        if state is None or state.cancelled or round_index >= len(state.assistant_messages):
+        if state is None or round_index >= len(state.assistant_messages):
+            return None
+        if state.cancelled and not allow_cancelled:
             return None
         if round_index in state.replies_emitted:
             return None

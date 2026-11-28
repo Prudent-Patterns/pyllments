@@ -106,8 +106,50 @@ class HttpChatModel(Model):
         ),
     )
     retry_backoff = param.Number(default=0.5, doc="Seconds before the first retry; doubles each time")
+    first_byte_timeout = param.Number(
+        default=120.0,
+        allow_None=True,
+        bounds=(0, None),
+        doc="Slow limit (seconds) to receive response headers/first byte; retriable via transport_retries. None disables.",
+    )
+    stream_idle_timeout = param.Number(
+        default=60.0,
+        allow_None=True,
+        bounds=(0, None),
+        doc="Stalled limit (seconds) between SSE chunks once streaming has started; never retried. None disables.",
+    )
 
     error_label = "Chat request failed"
+
+    async def _await_with_timeout(self, coro, timeout: float | None, label: str):
+        if timeout is None:
+            return await coro
+        try:
+            return await asyncio.wait_for(coro, timeout=float(timeout))
+        except asyncio.TimeoutError as exc:
+            raise TimeoutError(f"{self.error_label}: {label} after {timeout}s") from exc
+
+    async def _iter_with_idle_timeout(self, events: AsyncIterator[Any]) -> AsyncIterator[Any]:
+        """Yield from ``events``, failing with TimeoutError if silence exceeds ``stream_idle_timeout``."""
+        iterator = aiter(events)
+        try:
+            while True:
+                try:
+                    event = await self._await_with_timeout(
+                        anext(iterator),
+                        self.stream_idle_timeout,
+                        "stream stalled",
+                    )
+                except StopAsyncIteration:
+                    break
+                yield event
+        finally:
+            aclose = getattr(iterator, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except Exception:
+                    pass
 
     def _raise_http_error(self, payload: Any, status: int | None = None) -> None:
         prefix = self.error_label
@@ -129,7 +171,11 @@ class HttpChatModel(Model):
         buffer = ""
         try:
             while True:
-                chunk = await reader.read()
+                chunk = await self._await_with_timeout(
+                    reader.read(),
+                    self.stream_idle_timeout,
+                    "stream stalled",
+                )
                 done = bool(getattr(chunk, "done", False))
                 value = getattr(chunk, "value", None)
                 if value is not None:
@@ -160,11 +206,15 @@ class HttpChatModel(Model):
             yield parsed
 
     async def _workers_http_post(self, fetch, url: str, headers: dict[str, str], body: dict[str, Any], stream: bool):
-        response = await fetch(
-            url,
-            method="POST",
-            headers=headers,
-            body=json.dumps(body),
+        response = await self._await_with_timeout(
+            fetch(
+                url,
+                method="POST",
+                headers=headers,
+                body=json.dumps(body),
+            ),
+            self.first_byte_timeout,
+            "first-byte timeout",
         )
         status = int(getattr(response, "status", 0) or 0)
         if status >= 400:
@@ -180,6 +230,8 @@ class HttpChatModel(Model):
         return json.loads(text) if text else {}
 
     async def _stdlib_http_post(self, url: str, headers: dict[str, str], body: dict[str, Any], stream: bool):
+        timeout = float(self.first_byte_timeout) if self.first_byte_timeout is not None else None
+
         def _call() -> tuple[int, str]:
             request = urllib.request.Request(
                 url,
@@ -188,13 +240,18 @@ class HttpChatModel(Model):
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(request) as response:
+                kwargs = {"timeout": timeout} if timeout is not None else {}
+                with urllib.request.urlopen(request, **kwargs) as response:
                     return int(response.status), response.read().decode("utf-8")
             except urllib.error.HTTPError as exc:
                 err_body = exc.read().decode("utf-8", errors="replace")
                 raise ValueError(f"{self.error_label} ({exc.code}): {err_body}") from exc
 
-        _status, text = await asyncio.to_thread(_call)
+        _status, text = await self._await_with_timeout(
+            asyncio.to_thread(_call),
+            self.first_byte_timeout,
+            "first-byte timeout",
+        )
         if stream:
             async def _lines():
                 for line in text.splitlines():
