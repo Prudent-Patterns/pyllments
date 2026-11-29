@@ -57,6 +57,18 @@ class TurnHandle:
                 turn_usage=turn_usage,
                 round_index=round_index,
             )
+        if state is not None and state.done and not state.cancelled:
+            resolved_round = round_index
+            if state.assistant_messages and (
+                resolved_round is None or resolved_round >= len(state.assistant_messages)
+            ):
+                resolved_round = len(state.assistant_messages) - 1
+            return MessageStreamEvent(
+                type='done',
+                usage=last_usage,
+                turn_usage=turn_usage,
+                round_index=resolved_round,
+            )
         return MessageStreamEvent(
             type='cancelled',
             usage=last_usage,

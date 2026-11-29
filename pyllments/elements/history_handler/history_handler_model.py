@@ -25,6 +25,7 @@ from .history_projection import (
     prompt_size,
     repair_tool_pairs,
     resolve_tier_interval,
+    validate_tool_pairs,
 )
 from .history_store import (
     HistoryRecord,
@@ -102,6 +103,7 @@ class HistoryHandlerModel(Model):
 
         self._pending_delete_ids: List[str] = []
         self._pending_append_records: List[HistoryRecord] = []
+        self._sync_tasks: set[asyncio.Task[Any]] = set()
         self._next_seq = 0
         self._window_start_seq = 0
         self._turn = 0
@@ -226,6 +228,7 @@ class HistoryHandlerModel(Model):
                 entry.payload,
                 entry.raw_token_count,
                 entry.summarized,
+                metadata=entry.metadata,
             )
             if record is None:
                 continue
@@ -237,10 +240,14 @@ class HistoryHandlerModel(Model):
                     "payload_data": record.payload_data,
                     "raw_token_count": record.raw_token_count,
                     "summarized": record.summarized,
-                    "metadata": dict(entry.metadata or record.metadata or {}),
+                    "metadata": dict(record.metadata or {}),
                 }
             )
         return exported
+
+    def validate_tool_pairs(self) -> None:
+        """Assert every assistant tool call in memory has a matching result and no orphans (G12)."""
+        validate_tool_pairs(list(self.history))
 
     def _effective_tier_intervals(self) -> List[TierInterval]:
         ctx = self._effective_context_limit()
@@ -357,10 +364,16 @@ class HistoryHandlerModel(Model):
                 entry.payload,
                 entry.raw_token_count,
                 entry.summarized,
+                metadata=entry.metadata,
             )
             if record is not None:
                 self._pending_append_records.append(record)
-            self._schedule_task(self._sync_store())
+            self._track_sync_task(self._schedule_task(self._sync_store()))
+
+    def _track_sync_task(self, task: Any) -> None:
+        if isinstance(task, asyncio.Task):
+            self._sync_tasks.add(task)
+            task.add_done_callback(self._sync_tasks.discard)
 
     def _drain_pending_store_ops(self) -> tuple[List[str], List[HistoryRecord]]:
         delete_ids = self._pending_delete_ids.copy()
@@ -378,7 +391,12 @@ class HistoryHandlerModel(Model):
             await self._history_store.delete_records(delete_ids)
 
     async def flush_store(self):
-        """Apply pending store writes on the current event loop."""
+        """Await all in-flight sync tasks and apply any remaining pending store writes."""
+        while True:
+            pending = [t for t in list(self._sync_tasks) if not t.done()]
+            if not pending:
+                break
+            await asyncio.gather(*pending, return_exceptions=True)
         delete_ids, append_records = self._drain_pending_store_ops()
         await self._apply_store_ops(delete_ids, append_records)
 
@@ -426,7 +444,7 @@ class HistoryHandlerModel(Model):
             if entry.entry_id in id_set:
                 entry.summarized = True
         if self._history_store is not None and entry_ids:
-            self._schedule_task(self._mark_summarized_async(entry_ids))
+            self._track_sync_task(self._schedule_task(self._mark_summarized_async(entry_ids)))
 
     async def _mark_summarized_async(self, entry_ids: List[str]):
         if self._history_store is None:

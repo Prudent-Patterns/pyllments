@@ -232,6 +232,17 @@ def check_tool_pairs(entries: List[HistoryEntry]) -> dict[str, int]:
     return stats
 
 
+def validate_tool_pairs(entries: List[HistoryEntry]) -> None:
+    """Assert every assistant tool call has a matching result and no orphan results exist (G12)."""
+    stats = check_tool_pairs(entries)
+    if stats["synthesized_results"] or stats["dropped_orphans"]:
+        raise ValueError(
+            "Invalid history tool pairs: "
+            f"unpaired_calls={stats['synthesized_results']}, "
+            f"orphaned_results={stats['dropped_orphans']}"
+        )
+
+
 def repair_tool_pairs(
     entries: List[HistoryEntry],
     *,

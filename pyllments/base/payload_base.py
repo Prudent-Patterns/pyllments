@@ -41,6 +41,37 @@ class Payload(Component):
             model.seal()
         return self
 
+    def to_record(
+        self,
+        *,
+        entry_id: str | None = None,
+        raw_token_count: int | None = None,
+        summarized: bool = False,
+        metadata: dict | None = None,
+    ) -> dict:
+        """Serialize this payload into the canonical record dict (tokens, usage, metadata)."""
+        from pyllments.elements.history_handler.history_store import payload_to_dict
+
+        return payload_to_dict(
+            self,
+            entry_id=entry_id,
+            raw_token_count=raw_token_count,
+            summarized=summarized,
+            metadata=metadata,
+        )
+
+    @classmethod
+    def from_record(cls, record: dict) -> "Payload":
+        """Reconstruct a payload from its canonical record dict."""
+        from pyllments.elements.history_handler.history_store import dict_to_payload
+
+        payload = dict_to_payload(record)
+        if cls is not Payload and not isinstance(payload, cls):
+            raise TypeError(
+                f"Expected record for {cls.__name__}, got {type(payload).__name__}"
+            )
+        return payload
+
     @staticmethod
     def _load_css(key, module_path):
         """Load CSS from a file, returning an empty string if not found."""

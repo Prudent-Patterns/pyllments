@@ -94,7 +94,7 @@ def _deserialize_message(data: dict) -> MessagePayload:
 
 
 def _serialize_tool_use(payload: ToolUsePayload) -> dict:
-    data = {
+    data: dict[str, Any] = {
         "flow_id": payload.model.flow_id,
         "flow_version": payload.model.flow_version,
         "executor_element_name": payload.model.executor_element_name,
@@ -108,10 +108,15 @@ def _serialize_tool_use(payload: ToolUsePayload) -> dict:
         data["tokens"] = int(payload.model.tokens)
     if payload.model.tokens_source is not None:
         data["tokens_source"] = payload.model.tokens_source
+    if payload.model.usage is not None:
+        usage = payload.model.usage
+        data["usage"] = usage.to_dict() if hasattr(usage, "to_dict") else usage
     return data
 
 
 def _deserialize_tool_use(data: dict) -> ToolUsePayload:
+    from pyllments.payloads.message.usage import Usage
+
     kwargs: dict[str, Any] = {
         "flow_id": data.get("flow_id"),
         "flow_version": data.get("flow_version"),
@@ -126,6 +131,11 @@ def _deserialize_tool_use(data: dict) -> ToolUsePayload:
         kwargs["tokens"] = int(data["tokens"])
     if data.get("tokens_source") is not None:
         kwargs["tokens_source"] = data["tokens_source"]
+    if data.get("usage") is not None:
+        raw_usage = data["usage"]
+        kwargs["usage"] = (
+            raw_usage if isinstance(raw_usage, Usage) else Usage.from_dict(raw_usage)
+        )
     return ToolUsePayload(**kwargs)
 
 
@@ -163,7 +173,13 @@ register_payload_serializer(
 )
 
 
-def payload_to_record(entry_id: str, payload: Any, raw_token_count: int, summarized: bool = False) -> Optional["HistoryRecord"]:
+def payload_to_record(
+    entry_id: str,
+    payload: Any,
+    raw_token_count: int,
+    summarized: bool = False,
+    metadata: Optional[dict[str, Any]] = None,
+) -> Optional["HistoryRecord"]:
     """Build a HistoryRecord from a payload, or None if unsupported."""
     payload_type = type(payload).__name__
     serializer = _SERIALIZERS.get(payload_type)
@@ -171,6 +187,13 @@ def payload_to_record(entry_id: str, payload: Any, raw_token_count: int, summari
         logger.warning("No serializer for payload type %s; skipping persistence.", payload_type)
         return None
     ts = _payload_timestamp(payload)
+    merged_meta = dict(metadata or {})
+    run_id = getattr(payload, "run_id", None)
+    if run_id and "run_id" not in merged_meta:
+        merged_meta["run_id"] = str(run_id)
+    step = getattr(payload, "step", None)
+    if step is not None and "step" not in merged_meta:
+        merged_meta["step"] = int(step)
     return HistoryRecord(
         entry_id=entry_id,
         timestamp=ts,
@@ -178,6 +201,7 @@ def payload_to_record(entry_id: str, payload: Any, raw_token_count: int, summari
         payload_data=serializer(payload),
         raw_token_count=raw_token_count,
         summarized=summarized,
+        metadata=merged_meta,
     )
 
 
@@ -187,7 +211,70 @@ def record_to_payload(record: HistoryRecord) -> Optional[Any]:
     if deserializer is None:
         logger.warning("No deserializer for payload type %s", record.payload_type)
         return None
-    return deserializer(record.payload_data)
+    payload = deserializer(record.payload_data)
+    if payload is not None and isinstance(record.metadata, dict):
+        if "run_id" in record.metadata:
+            payload.run_id = record.metadata["run_id"]
+        if "step" in record.metadata:
+            payload.step = record.metadata["step"]
+    return payload
+
+
+def payload_to_dict(
+    payload: Any,
+    *,
+    entry_id: Optional[str] = None,
+    raw_token_count: Optional[int] = None,
+    summarized: bool = False,
+    metadata: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Serialize a finished payload into the one canonical record dict (G12/2b)."""
+    from pyllments.elements.history_handler.history_projection import payload_token_count
+
+    tokens = raw_token_count
+    if tokens is None:
+        stored = getattr(getattr(payload, "model", None), "tokens", None)
+        tokens = int(stored) if isinstance(stored, int) and stored > 0 else payload_token_count(payload)
+    record = payload_to_record(
+        entry_id or new_entry_id(),
+        payload,
+        int(tokens),
+        summarized=summarized,
+        metadata=metadata,
+    )
+    if record is None:
+        raise ValueError(f"No record serializer registered for {type(payload).__name__}")
+    return {
+        "entry_id": record.entry_id,
+        "timestamp": record.timestamp,
+        "payload_type": record.payload_type,
+        "payload_data": record.payload_data,
+        "raw_token_count": record.raw_token_count,
+        "summarized": record.summarized,
+        "metadata": dict(record.metadata or {}),
+    }
+
+
+def dict_to_payload(raw: dict[str, Any] | "HistoryRecord") -> Any:
+    """Reconstruct a payload from the canonical record dict or HistoryRecord (G12/2b)."""
+    if isinstance(raw, HistoryRecord):
+        record = raw
+    elif isinstance(raw, dict):
+        record = HistoryRecord(
+            entry_id=str(raw.get("entry_id") or new_entry_id()),
+            timestamp=float(raw.get("timestamp") or 0.0),
+            payload_type=str(raw.get("payload_type") or ""),
+            payload_data=dict(raw.get("payload_data") or {}),
+            raw_token_count=int(raw.get("raw_token_count") or 0),
+            summarized=bool(raw.get("summarized", False)),
+            metadata=dict(raw.get("metadata") or {}),
+        )
+    else:
+        raise TypeError(f"Unsupported record type: {type(raw).__name__}")
+    payload = record_to_payload(record)
+    if payload is None:
+        raise ValueError(f"Unsupported payload_type in record: {record.payload_type!r}")
+    return payload
 
 
 def new_entry_id() -> str:
