@@ -138,13 +138,22 @@ class Flow:
         shape: RunShape | None = None,
         on_step: Callable[[int, list[Any], list[Any]], Any] | None = None,
         run_id: str | None = None,
+        resume: list[dict[str, Any]] | None = None,
+        resume_count: int = 0,
         cancel_running: bool = False,
         cancel_reason: str = "superseded",
     ) -> Run:
         """Start a new run, optionally cancelling and settling any running run first."""
         while cancel_running and self.run is not None:
             await self.cancel_running(reason=cancel_reason)
-        return self.start(input_value, shape=shape, on_step=on_step, run_id=run_id)
+        return self.start(
+            input_value,
+            shape=shape,
+            on_step=on_step,
+            run_id=run_id,
+            resume=resume,
+            resume_count=resume_count,
+        )
 
     def start(
         self,
@@ -153,6 +162,8 @@ class Flow:
         shape: RunShape | None = None,
         on_step: Callable[[int, list[Any], list[Any]], Any] | None = None,
         run_id: str | None = None,
+        resume: list[dict[str, Any]] | None = None,
+        resume_count: int = 0,
     ) -> Run:
         """Claim this flow synchronously and start a disposable :class:`Run`.
 
@@ -170,8 +181,20 @@ class Flow:
             run_id=run_id,
             on_step=on_step,
             cancel_grace_seconds=self.cancel_grace_seconds,
+            resume_records=resume,
+            resume_count=resume_count,
         )
         self._active_run = run
+
+        if (
+            run.shape.max_resumes is not None
+            and run.resume_count > run.shape.max_resumes
+        ):
+            run.fail(
+                f"Run exceeded max_resumes ({run.shape.max_resumes})",
+                reason="resume_limit_exceeded",
+            )
+            return run
 
         if self.gateway is not None and self.entry is None:
             run.spawn(self._drive_gateway(run, input_value), name=f"flow-gateway-{run.run_id}")
@@ -276,7 +299,9 @@ class Flow:
                         )
                     elif event.type == "tool_calls_complete":
                         step_round = event.round_index if event.round_index is not None else round_index
-                        await run.record_step(step_round, usage=event.usage)
+                        # Record round usage now so mid-tool cancels keep it; on_step fires
+                        # at the whole-step boundary once tool_results are committed (G12).
+                        run.record_round_usage(step_round, event.usage)
                         run.publish(
                             RunEvent(
                                 run_id=run.run_id,
@@ -299,14 +324,14 @@ class Flow:
                     elif event.type == "error":
                         step_round = event.round_index if event.round_index is not None else round_index
                         if event.usage is not None:
-                            await run.record_step(step_round, usage=event.usage)
+                            run.record_round_usage(step_round, event.usage)
                         err_msg = str(event.error or "turn_error")
                         run.fail(err_msg, reason=classify_error_reason(err_msg))
                         return
                     elif event.type == "cancelled":
                         step_round = event.round_index if event.round_index is not None else round_index
                         if event.usage is not None:
-                            await run.record_step(step_round, usage=event.usage)
+                            run.record_round_usage(step_round, event.usage)
                         if not run.is_done and not run.is_cancelling:
                             pending_aborts = [t for t in list(gateway._pending_abort_tasks) if not t.done()]
                             if pending_aborts:
@@ -315,10 +340,18 @@ class Flow:
                         return
                     elif event.type == "done":
                         step_round = event.round_index if event.round_index is not None else round_index
-                        if event.usage is not None:
-                            await run.record_step(step_round, usage=event.usage)
-                        # Wait for finished assistant reply to reach history before completing.
+                        # Wait for finished assistant reply to reach history before step save/complete.
                         await gateway.ports.output["assistant_message_output"].drain()
+                        state = gateway.model.get_turn_state(turn_id)
+                        if state is not None and step_round < len(state.assistant_messages):
+                            last_reply = state.assistant_messages[step_round]
+                            await run.record_step(
+                                step_round,
+                                usage=event.usage or last_reply.model.usage,
+                                payloads=[last_reply],
+                            )
+                        elif state is None and event.usage is not None:
+                            await run.record_step(step_round, usage=event.usage)
                         run.complete(result="".join(final_parts))
                         return
         except asyncio.CancelledError:

@@ -37,6 +37,7 @@ RUN_REASONS = (
     "context_too_long",
     "provider_error",
     "stream_stalled",
+    "resume_limit_exceeded",
     "execution_error",
 )
 
@@ -76,6 +77,7 @@ class RunShape:
     stream_idle_timeout: float | None = None
     tool_timeout: float | None = None
     deadline: float | None = None
+    max_resumes: int | None = None
     extra: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -87,6 +89,8 @@ class RunShape:
             raise ValueError("parallel_tools must be >= 0")
         if self.tool_result_tokens is not None and self.tool_result_tokens < 1:
             raise ValueError("tool_result_tokens must be >= 1")
+        if self.max_resumes is not None and self.max_resumes < 0:
+            raise ValueError("max_resumes must be >= 0")
         if self.tool_allowances is not None:
             normalized: list[ToolAllowance] = []
             for entry in self.tool_allowances:
@@ -210,12 +214,20 @@ class Run:
         run_id: str | None = None,
         on_step: Callable[[int, list[UsageLine], list[Any]], Any] | None = None,
         cancel_grace_seconds: float = 5.0,
+        resume_records: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+        resume_count: int = 0,
     ):
         self.flow = flow
         self.shape = shape or RunShape()
         self.run_id = run_id or str(uuid4())
         self.on_step = on_step
         self.cancel_grace_seconds = float(cancel_grace_seconds)
+        self.resume_records: tuple[dict[str, Any], ...] = tuple(
+            dict(record) for record in (resume_records or ())
+        )
+        self.resume_count = int(resume_count)
+        if self.resume_count < 0:
+            raise ValueError("resume_count must be >= 0")
 
         self._loop = asyncio.get_running_loop()
         self._done_future: asyncio.Future[RunOutcome] = self._loop.create_future()
@@ -229,6 +241,7 @@ class Run:
         self._replies: list[Any] = []
         self._round_usages: dict[int, Usage] = {}
         self._extra_lines: dict[int, list[UsageLine]] = {}
+        self._partial_lines: dict[int, list[UsageLine]] = {}
         self._step_fired: set[int] = set()
 
         self._event_buffer: list[RunEvent] = []
@@ -318,26 +331,55 @@ class Run:
         for queue in list(self._subscribers):
             queue.put_nowait(event)
 
+    def record_round_usage(self, round_index: int, usage: Usage | None) -> None:
+        """Store a round's model usage without firing the whole-step ``on_step`` hook."""
+        if usage is not None:
+            self._round_usages[round_index] = usage
+
     async def record_step(
         self,
         round_index: int,
         usage: Usage | None = None,
         payloads: list[Any] | None = None,
-    ) -> None:
-        """Record a step's usage lines and invoke ``on_step`` once per round."""
+        *,
+        partial: bool = False,
+    ) -> bool:
+        """Record a committed step's usage and await ``on_step`` once per whole step.
+
+        When ``partial=True`` (a finished item in a still-open resumable batch),
+        ``on_step`` is awaited with that item's payloads and lines without
+        marking the whole step closed. Returns ``False`` only if ``on_step``
+        explicitly returned ``False`` to request stopping before the next step.
+        """
+        if partial:
+            lines: list[UsageLine] = list(usage.lines) if usage is not None else []
+            if lines:
+                self._partial_lines.setdefault(round_index, []).extend(lines)
+            if self.on_step is not None:
+                res = self.on_step(round_index, lines, list(payloads or ()))
+                if asyncio.iscoroutine(res):
+                    res = await res
+                if res is False:
+                    return False
+            return True
+
         if usage is not None:
             self._round_usages[round_index] = usage
         if round_index in self._step_fired:
-            return
+            return True
         self._step_fired.add(round_index)
-        lines: list[UsageLine] = []
-        if usage is not None:
-            lines.extend(usage.lines)
+        resolved_usage = usage or self._round_usages.get(round_index)
+        lines = []
+        if resolved_usage is not None:
+            lines.extend(resolved_usage.lines)
         lines.extend(self._extra_lines.get(round_index, ()))
         if self.on_step is not None:
             res = self.on_step(round_index, lines, list(payloads or ()))
             if asyncio.iscoroutine(res):
-                await res
+                res = await res
+            if res is False:
+                return False
+        return True
 
     def add_usage_lines(self, round_index: int, lines: list[UsageLine]) -> None:
         """Attach non-model billable usage lines (e.g. paid tools) to a step."""
@@ -354,25 +396,33 @@ class Run:
                 await res
 
     def current_usage(self) -> TurnUsage:
-        """Aggregate usage from recorded steps and tracked replies."""
+        """Aggregate usage from recorded steps, partial saves, and tracked replies."""
         rounds: list[Usage] = []
         if self._replies:
             for idx, reply in enumerate(self._replies):
                 reply_usage = getattr(getattr(reply, "model", None), "usage", None)
                 recorded = self._round_usages.get(idx)
                 chosen = reply_usage or recorded
-                extra = self._extra_lines.get(idx, [])
+                extra = [*self._extra_lines.get(idx, ()), *self._partial_lines.get(idx, ())]
                 if chosen is not None and extra:
                     rounds.append(Usage(lines=chosen.lines + tuple(extra)))
                 elif chosen is not None:
                     rounds.append(chosen)
                 elif extra:
                     rounds.append(Usage(lines=tuple(extra)))
+            for idx in sorted(
+                i
+                for i in (set(self._extra_lines) | set(self._partial_lines))
+                if i >= len(self._replies)
+            ):
+                extra = [*self._extra_lines.get(idx, ()), *self._partial_lines.get(idx, ())]
+                if extra:
+                    rounds.append(Usage(lines=tuple(extra)))
             return TurnUsage.from_rounds(rounds, request_count=len(self._replies))
 
-        for idx in sorted(set(self._round_usages) | set(self._extra_lines)):
+        for idx in sorted(set(self._round_usages) | set(self._extra_lines) | set(self._partial_lines)):
             chosen = self._round_usages.get(idx)
-            extra = self._extra_lines.get(idx, [])
+            extra = [*self._extra_lines.get(idx, ()), *self._partial_lines.get(idx, ())]
             if chosen is not None and extra:
                 rounds.append(Usage(lines=chosen.lines + tuple(extra)))
             elif chosen is not None:

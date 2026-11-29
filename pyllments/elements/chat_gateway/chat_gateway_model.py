@@ -422,12 +422,14 @@ class ChatGatewayModel(Model):
         self.cancel_turn(turn_id)
 
     async def _wait_until(self, state: TurnState, ready) -> bool:
-        """Wait for ``ready(state)``; False when the turn was cancelled first."""
+        """Wait for ``ready(state)``; False when the turn ended or was cancelled first."""
         while True:
             if state.cancelled:
                 return False
             if ready(state):
                 return True
+            if state.done:
+                return False
             state.changed.clear()
             await state.changed.wait()
 

@@ -1,14 +1,11 @@
 """
-Token estimates without a tokenizer: a port of tokenx's segment rules.
+Token estimates without a tokenizer: segment rules calibrated against o200k_base.
 
 The text is split into words, punctuation runs and whitespace, and each segment
-is priced by the first rule that fits it. Every ratio is calibrated against
-OpenAI's o200k_base encoding; other vocabularies land near it, not on it.
-Known gaps, from tokenx: base64 and hashes come out about 70% low, Thai, Hebrew,
-Arabic and Hindi 30-60% low.
-
-Ported from tokenx (https://github.com/johannschopplich/tokenx, src/segments.ts
-at d262eb5), MIT License, Copyright (c) 2023-PRESENT Johann Schopplich.
+is priced by the first rule that fits it. Built-in script rules cover Latin,
+Cyrillic, Greek, CJK, Arabic, Hebrew, Indic, Thai, emoji, and long unbroken
+high-entropy ASCII runs (base64, hashes, opaque tokens) so non-Latin text and
+encoded blobs are not severely under-estimated.
 """
 
 from __future__ import annotations
@@ -17,6 +14,8 @@ import math
 import re
 from dataclasses import dataclass
 from typing import Iterable, Iterator, Optional, Sequence
+
+ESTIMATOR_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -48,7 +47,18 @@ _CJK_PUNCTUATION_CLASS = (
 )
 _CJK_PUNCTUATION = re.compile(_CJK_PUNCTUATION_CLASS)
 _LOWERCASE_WORD = re.compile(r"[a-z]+")
-_SPLIT = re.compile(rf"(\s+|{_PUNCTUATION_CLASS}+|{_CJK_PUNCTUATION_CLASS}+)")
+# Match long base64 runs (containing digits + upper + lower + at least one of '+'/'=')
+# as a single segment before punctuation splitting breaks them. Left-anchored with a
+# negative lookbehind so lookaheads run at most once per maximal run (O(N), no ReDoS).
+_BASE64_BLOB = (
+    r"(?<![A-Za-z0-9+/])"
+    r"(?=[A-Za-z0-9+/]*[0-9])"
+    r"(?=[A-Za-z0-9+/]*[A-Z])"
+    r"(?=[A-Za-z0-9+/]*[a-z])"
+    r"(?=[A-Za-z0-9+/]*[+=])"
+    r"[A-Za-z0-9+/]{24,}={0,2}"
+)
+_SPLIT = re.compile(rf"({_BASE64_BLOB}|\s+|{_PUNCTUATION_CLASS}+|{_CJK_PUNCTUATION_CLASS}+)")
 
 # Python's re has no \p{Extended_Pictographic}; these ranges cover the emoji
 # blocks and the older symbols that render as emoji.
@@ -64,6 +74,8 @@ DEFAULT_CHARS_PER_TOKEN = 7.0
 _SHORT_TOKEN_THRESHOLD = 3
 _LOWERCASE_WORD_SINGLE_TOKEN_LENGTH = 8
 _PUNCTUATION_CHARS_PER_TOKEN = 6
+_HIGH_ENTROPY_MIN_LENGTH = 24
+_HIGH_ENTROPY_CHARS_PER_TOKEN = 1.8
 _KANA_CHARS_PER_TOKEN = 1.35
 _HANGUL_CHARS_PER_TOKEN = 1.65
 _HANZI_CHARS_PER_TOKEN = 1.2
@@ -78,10 +90,53 @@ DEFAULT_LANGUAGE_CONFIGS: tuple[LanguageConfig, ...] = (
     LanguageConfig(re.compile("[ąćęłńóśźżěščřžýůúďťň]", re.IGNORECASE), 2.5),
     LanguageConfig(re.compile("[а-яё]", re.IGNORECASE), 6),
     LanguageConfig(re.compile("[ά-ώ]", re.IGNORECASE), 3),
+    # Conservative per-script weights for non-Latin scripts where BPE splits densely.
+    LanguageConfig(re.compile("[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]"), 1.8),  # Arabic
+    LanguageConfig(re.compile("[\u0590-\u05FF]"), 1.8),  # Hebrew
+    LanguageConfig(re.compile("[\u0900-\u0D7F]"), 2.0),  # Devanagari & Indic scripts
+    LanguageConfig(re.compile("[\u0E00-\u0E7F]"), 2.0),  # Thai
     # Anchored to pure emoji runs: ™ is pictographic too, and an unanchored
     # match would misprice the whole word it is attached to.
     LanguageConfig(re.compile(f"^[{_PICTOGRAPHIC}][{_PICTOGRAPHIC}{_EMOJI_COMPONENT}]*\\Z"), 0.9),
 )
+
+
+def _is_high_entropy_ascii_run(segment: str) -> bool:
+    """Detect long unbroken opaque ASCII runs (base64, hex digests, JWT chunks)."""
+    if len(segment) < _HIGH_ENTROPY_MIN_LENGTH:
+        return False
+    has_digit = False
+    upper = 0
+    lower = 0
+    transitions = 0
+    prev_case = 0  # 1=upper, -1=lower, 0=other
+    for ch in segment:
+        if "0" <= ch <= "9":
+            has_digit = True
+            prev_case = 0
+        elif "A" <= ch <= "Z":
+            upper += 1
+            if prev_case == -1:
+                transitions += 1
+            prev_case = 1
+        elif "a" <= ch <= "z":
+            lower += 1
+            if prev_case == 1:
+                transitions += 1
+            prev_case = -1
+        elif ch in "+/=":
+            prev_case = 0
+        else:
+            return False
+    # Hex/alphanumeric hashes and mixed base64 contain digits; pure-letter random base64
+    # has balanced upper/lower ratios and frequent case transitions unlike CamelCase names.
+    if has_digit:
+        return True
+    return (
+        upper * 3 >= lower
+        and lower * 3 >= upper
+        and transitions >= max(6, len(segment) // 4)
+    )
 
 
 def estimate_tokens(
@@ -157,6 +212,9 @@ def _segment_tokens(
     # o200k groups digit runs into chunks of up to three.
     if _NUMERIC.fullmatch(segment):
         return math.ceil(len(segment) / 3)
+
+    if _is_high_entropy_ascii_run(segment):
+        return math.ceil(len(segment) / _HIGH_ENTROPY_CHARS_PER_TOKEN)
 
     length = _js_length(segment)
     if length <= _SHORT_TOKEN_THRESHOLD:

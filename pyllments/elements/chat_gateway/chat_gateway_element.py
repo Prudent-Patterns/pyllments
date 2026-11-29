@@ -263,6 +263,9 @@ class ChatGatewayElement(Element):
                     )
                     return
                 if verdict == "deny":
+                    payload.model.metadata["execution_owner"] = (
+                        self.model.current_execution_owner()
+                    )
                     payload.model.deny(
                         reason=(
                             f"Tool round budget reached ({max_rounds} rounds). "
@@ -409,13 +412,48 @@ class ChatGatewayElement(Element):
         await self._invoke_hook(self.model.on_tool_result, notice)
         turn_id = payload.model.metadata.get("turn_id")
         if active:
+            step_round: int | None = None
+            step_reply = None
             if turn_id:
                 state = self.model.get_turn_state(turn_id)
                 if state is not None and state.rounds:
-                    await self._emit_finished_reply(turn_id, state.rounds - 1)
-                self.model.record_tool_results(turn_id, payload)
+                    step_round = state.rounds - 1
+                    step_reply = state.assistant_messages[step_round]
+                    await self._emit_finished_reply(turn_id, step_round)
             await self.ports.output["tool_result_output"].stage_emit(payload=payload)
+
+            run = self.flow.run if self.flow is not None else None
+            should_continue = True
+            if (
+                run is not None
+                and not run.is_done
+                and not run.is_cancelling
+                and not (turn_id and self.model.is_turn_cancelled(turn_id))
+                and step_round is not None
+                and step_reply is not None
+            ):
+                try:
+                    should_continue = await run.record_step(
+                        step_round,
+                        usage=step_reply.model.usage,
+                        payloads=[step_reply, payload],
+                    )
+                except Exception as exc:
+                    if turn_id:
+                        self.model.fail_turn(turn_id, str(exc))
+                    run.fail(exc)
+                    return
+
             if turn_id:
+                self.model.record_tool_results(turn_id, payload)
+                if not should_continue:
+                    self.model.complete_turn(turn_id)
+                    return
+                if (
+                    self.model.is_turn_cancelled(turn_id)
+                    or (run is not None and (run.is_cancelling or run.is_done))
+                ):
+                    return
                 await self._emit_turn_notice(turn_id)
             return
 
