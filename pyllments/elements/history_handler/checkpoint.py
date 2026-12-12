@@ -35,10 +35,19 @@ NOTE_INSTRUCTION = (
 )
 
 
+class StaleCheckpoint(ValueError):
+    """A plan made before the history changed: the note may not cover what it should."""
+
+
 @dataclass(frozen=True)
 class CheckpointPlan:
-    """Where a checkpoint cuts the window: the first entry it keeps, and what falls out."""
+    """Where a checkpoint cuts the window: the first entry it keeps, and what falls out.
 
+    ``made_at`` marks the history it was planned on; ``apply_checkpoint`` refuses
+    it once an entry was added or left, or the window moved.
+    """
+
+    made_at: tuple[int, int, int]
     start_seq: int
     dropped_entries: int
     dropped_tokens: int

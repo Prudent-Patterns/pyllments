@@ -83,6 +83,21 @@ async def test_a_stalled_stream_is_a_stream_phase_provider_error():
     assert not is_transient(caught.value)
 
 
+async def test_a_line_dropped_mid_stream_on_workers_is_a_retryable_network_error():
+    from types import SimpleNamespace
+
+    class Reader:
+        async def read(self):
+            raise RuntimeError("TypeError: Network connection lost.")
+
+    response = SimpleNamespace(body=SimpleNamespace(getReader=Reader))
+    with pytest.raises(ProviderError) as caught:
+        async for _ in HttpChatModel()._iter_response_lines(response):
+            pass
+    assert (caught.value.kind, caught.value.phase) == ("network", "stream")
+    assert caught.value.retryable and not is_transient(caught.value)
+
+
 async def test_transport_retries_a_busy_provider_then_gives_up_on_a_bad_request():
     model = HttpChatModel(transport_retries=2, retry_backoff=0)
     calls = []

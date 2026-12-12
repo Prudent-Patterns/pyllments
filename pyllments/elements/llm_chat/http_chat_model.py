@@ -357,11 +357,21 @@ class HttpChatModel(Model):
         buffer = ""
         try:
             while True:
-                chunk = await self._await_with_timeout(
-                    reader.read(),
-                    idle_limit,
-                    "stream stalled",
-                )
+                try:
+                    chunk = await self._await_with_timeout(
+                        reader.read(),
+                        idle_limit,
+                        "stream stalled",
+                    )
+                except ProviderError:
+                    raise
+                except Exception as exc:
+                    # The line dropped after the reply began (a JS read error on Workers).
+                    raise ProviderError(
+                        f"{self.error_label}: connection lost mid-stream: {exc}",
+                        kind="network",
+                        phase="stream",
+                    ) from exc
                 done = bool(getattr(chunk, "done", False))
                 value = getattr(chunk, "value", None)
                 if value is not None:

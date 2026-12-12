@@ -8,6 +8,8 @@ LLMChatElement's ``request_check`` reports whether each one only appended.
 
 import asyncio
 
+import pytest
+
 from pyllments.elements.chat_gateway import ChatGatewayElement
 from pyllments.elements.context_builder import ContextBuilderElement
 from pyllments.elements.history_handler import HistoryHandlerElement
@@ -172,17 +174,49 @@ async def test_a_window_sized_from_the_providers_count_leaves_out_the_rest_of_th
 
 
 async def test_after_a_checkpoint_a_cold_start_does_not_anchor_on_a_reply_from_before_it():
-    usage = {"input_tokens": 5000, "output_tokens": 10}
-    script = [{"content": "One.", "usage": usage}, {"content": "Two.", "usage": usage}]
-    flow, _llm, tools = _flow(script, context_token_limit=4000)
+    small = {"input_tokens": 300, "output_tokens": 10}
+    large = {"input_tokens": 1200, "output_tokens": 10}
+    script = [{"content": "One.", "usage": small}, {"content": "Two.", "usage": large}]
+    flow, _llm, tools = _flow(script, context_token_limit=1000)
     await _turns(flow, tools, ["First?", "Second?"])
     history = flow.history.model
-    assert history._current_window_size() > 4000, "anchored on the reported count"
-    plan = history.plan_checkpoint(0.4, force=True)
+    assert history._current_window_size() > 1000, "anchored on the reported count"
+    plan = history.plan_checkpoint(0.4)
     history.apply_checkpoint("So far: two questions.", plan)
     warm = history._current_window_size()
-    assert warm < 4000, "the reply from before the cut no longer anchors"
+    assert warm < 1000, "the reply from before the cut no longer anchors"
 
-    cold, _llm2, _tools2 = _flow(["x"], context_token_limit=4000)
+    cold, _llm2, _tools2 = _flow(["x"], context_token_limit=1000)
     cold.load(flow.records())
     assert cold.history.model._current_window_size() == warm
+
+
+async def test_a_checkpoint_never_cuts_inside_a_turn(monkeypatch):
+    import sys
+
+    module = sys.modules[__name__]
+
+    def big(name: str) -> str:
+        """Look a record up."""
+        return f"{name}: " + "detail " * (500 if name == "a" else 150)
+
+    monkeypatch.setattr(module, "lookup", big)
+    script = ["Hi.", _call("a"), _call("b"), "Ok."]
+    flow, _llm, tools = _flow(script, context_token_limit=600)
+    await _turns(flow, tools, ["Hello", "Are a and b on file?"], RunShape(tool_rounds=3))
+    # The last turn alone is over the limit: no cut keeps a user message.
+    assert flow.history.model.plan_checkpoint(0.4, when_over=0.8) is None
+
+
+async def test_a_checkpoint_planned_before_the_history_changed_is_refused():
+    from pyllments.elements.history_handler import StaleCheckpoint
+
+    long = "word " * 120
+    flow, _llm, tools = _flow([f"One {long}", f"Two {long}", "Three."], context_token_limit=250)
+    await _turns(flow, tools, ["First?", "Second?"])
+    history = flow.history.model
+    plan = history.plan_checkpoint(0.4)
+    assert plan is not None
+    await _turns(flow, tools, ["Third?"])
+    with pytest.raises(StaleCheckpoint):
+        history.apply_checkpoint("So far.", plan)

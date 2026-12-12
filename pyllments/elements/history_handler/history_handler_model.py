@@ -28,7 +28,7 @@ from .history_projection import (
     resolve_tier_interval,
     validate_tool_pairs,
 )
-from .checkpoint import CheckpointPlan
+from .checkpoint import CheckpointPlan, StaleCheckpoint
 from .history_store import (
     HistoryRecord,
     HistoryStore,
@@ -730,9 +730,11 @@ class HistoryHandlerModel(Model):
                     if tokens_from_there <= self.context_token_limit:
                         user_start = index
                     break
-        if user_start is not None:
-            start = user_start
-        seq = window[start].seq
+        if user_start is None:
+            # A window opens on a user message or not at all: a turn bigger than the
+            # limit is cut when the next user message starts a turn.
+            return None
+        seq = window[user_start].seq
         return seq if seq != self._window_start_seq else None
 
     def plan_checkpoint(
@@ -754,11 +756,16 @@ class HistoryHandlerModel(Model):
         dropped = [entry for entry in window if entry.seq < seq]
         kept = [entry for entry in window if entry.seq >= seq]
         return CheckpointPlan(
+            made_at=self._ledger_mark(),
             start_seq=seq,
             dropped_entries=len(dropped),
             dropped_tokens=sum(entry.raw_token_count for entry in dropped),
             kept_turns=sum(1 for entry in kept if _is_user_message(entry.payload)),
         )
+
+    def _ledger_mark(self) -> tuple[int, int, int]:
+        """Changes whenever an entry is added or leaves, or the window moves."""
+        return (self._next_seq, len(self.history), self._window_start_seq)
 
     def apply_checkpoint(self, note: str | MessagePayload, plan: CheckpointPlan) -> None:
         """Start the window at ``plan`` with ``note`` before it, replacing any earlier note.
@@ -771,6 +778,8 @@ class HistoryHandlerModel(Model):
         )
         if payload.model.band != "note":
             raise ValueError("A checkpoint note is a message in the 'note' band")
+        if plan.made_at != self._ledger_mark():
+            raise StaleCheckpoint("The history changed since this checkpoint was planned")
         payload.finish()
         self._note = HistoryEntry(
             payload=payload,

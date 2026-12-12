@@ -152,7 +152,7 @@ are new.
 
 | Method | When | What it does |
 |---|---|---|
-| `plan_checkpoint(fraction=0.4, force=False)` | before a turn starts | `CheckpointPlan` (new first entry, what falls out, turns kept) when the window has outgrown its limit; None while it fits |
+| `plan_checkpoint(fraction=0.4, when_over=1.0, force=False)` | between turns | `CheckpointPlan` (new first entry, what falls out, turns kept) when the window has outgrown its limit; None while it fits |
 | `apply_checkpoint(note, plan)` | after the note is written | the note (a system message, band `note`) replaces any earlier note; the window starts at the plan; earlier entries are fixed as shown |
 | `note` | any time | the current note, or None |
 
@@ -188,6 +188,12 @@ not only the window, so a window sized from it (the G7 anchor) was cut early by
 about the size of the system prompt, context and tool schemas. The history
 handler's new `outside_tokens` (the host's estimate of what each request sends
 besides the window) is subtracted from an anchored size.
+
+**Safety.** A plan never cuts inside a turn: a window opens on a user message
+or the plan is None (a single turn bigger than the limit waits for the next
+turn's cut). A plan carries `made_at`, the history it was made on;
+`apply_checkpoint` raises `StaleCheckpoint` once an entry was added or left or
+the window moved, so a host racing a turn cannot apply a note that misses it.
 
 **Still in place.** The summary-candidate ports and `SummarizerElement` are
 unchanged; for a fixed-start window the checkpoint replaces them.
