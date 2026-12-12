@@ -13,7 +13,9 @@ from pyllments.elements.llm_chat.anthropic_chat_model import (
 from pyllments.elements.llm_chat.http_chat_model import (
     ContextTooLongError,
     is_context_too_long,
+    ProviderError,
     is_transient,
+    provider_error,
 )
 from pyllments.elements.llm_chat.llm_chat_element import apply_effort_arg
 from pyllments.elements.llm_chat.openai_chat_model import (
@@ -146,7 +148,7 @@ async def test_retry_before_first_byte_and_no_retry_on_stall(make_model):
         nonlocal attempts2
         attempts2 += 1
         if attempts2 == 1:
-            raise ValueError("503 overloaded")
+            raise provider_error("Chat request failed", "overloaded", 503)
         return {"ok": True}
 
     model2._stdlib_http_post = flaky
@@ -170,7 +172,7 @@ async def test_retry_before_first_byte_and_no_retry_on_stall(make_model):
 
     model3._http_post = stalled_stream
     reply = model3.generate_response([MessagePayload(role="user", content="hi")])
-    with pytest.raises(TimeoutError, match="stalled"):
+    with pytest.raises(ProviderError, match="stalled"):
         async for _ in reply.model.aiter_events():
             pass
     assert post_calls == 1

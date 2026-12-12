@@ -1,0 +1,199 @@
+---
+title: "Runtime changes: failures, cache-stable context, parts, compaction"
+---
+
+Change notes for the `fortify-runtime` branch (December 2026). Each note says
+what a payload, port or element now means, when it fires, and what a flow
+author can now rely on. The aim: the prompt a flow sends only ever grows at
+its end between checkpoints, so every provider's prefix cache keeps matching,
+and every failure says what it was.
+
+## 1. Provider failures are typed
+
+**What changed.** Every backend raises `ProviderError` (in
+`elements/llm_chat/http_chat_model.py`) when a provider call fails:
+
+| Field | Meaning |
+|---|---|
+| `kind` | `rate_limited`, `overloaded`, `server`, `timeout`, `network`, `bad_request`, `auth`, `context_too_long`, `refused`, `stalled` |
+| `phase` | `request`: failed before the first chunk, nothing downstream saw output. `stream`: after output began |
+| `retryable` | the same request could succeed if sent again (busy, dropped, timed out; never a bad request) |
+| `status`, `body` | the HTTP status and the provider's error body, when there was one |
+
+The kind comes from the HTTP status and the error type the provider's body
+names, never from searching the message text: a 400 whose message mentions
+"429" stays a bad request. The Workers AI binding only gives text, so
+`binding_error` reads the first status code in it. `ContextTooLongError` is a
+`ProviderError` (and still a `ValueError`).
+
+**Retry rule.** The transport retries a `retryable` failure in phase
+`request` (`transport_retries`, doubling backoff). A `stream` failure is
+never retried inside the run: output already reached readers. A new run is
+the retry.
+
+**Run outcome.** `RunOutcome.cause` holds the exception that ended the run.
+`run_reason` follows the type: `context_too_long`, `stream_stalled`,
+`provider_error`; a plain `TimeoutError` is `deadline_exceeded`. The flow
+passes the turn's raw exception to `run.fail`, not its message.
+
+**Mock.** A script step `{"error": str, "kind"?: str, "after"?: str}` raises
+a `ProviderError` of that kind, before output or after the words in `after`.
+`MockChatModel.request_payloads` records the payloads of every request.
+
+## 2. Public run interface
+
+`Run.replies` (the provider replies, one per round begun) and
+`Run.tool_lines()` (billable tool usage by round) replace reads of private
+fields. `ChatGatewayModel.latest_turn()` returns the newest turn's state.
+
+## 3. The prompt only grows at its end between checkpoints
+
+**Why.** OpenAI, Anthropic, Gemini and Meta all cache a prompt by its exact
+prefix; any byte that changes bills everything after it at the full input
+price. Three habits changed earlier parts of the prompt at every turn: the
+gateway's notices left at the next turn, earlier turns lost their reasoning,
+and the last round switched `tool_choice` (which voids Anthropic's message
+cache). Each is gone.
+
+**`MessageModel.lifetime`** is `"durable"` or `"window"` (was `"turn"`). A
+window message (the gateway's notice) stays where it arrived until the
+window next moves, then leaves. It is stored and exported like any entry.
+
+**`MessageModel.band`** says where a message sits in a prompt laid out by how
+often each part changes, rarest first: `static` (same for every conversation),
+`frozen` (fixed when the conversation opens), `note` (changes at a checkpoint),
+`history` (the default; only grows at its end). `ContextBuilderElement`
+constants take a `band` key. The Anthropic backend puts a cache breakpoint at
+the end of each of the first three (at most three, plus automatic caching at
+the end), so a new note still reads the static and frozen parts from cache.
+
+**History handler (fixed-start window, `trim_to_fraction` set).** Nothing
+earlier changes between moves of the window's start. At a move (a turn that
+starts with the window over its limit, or the round-0 context-too-long
+retry), window messages of earlier turns leave and each earlier entry still in
+the window is fixed as the model will see it: its projection tier, without
+reasoning (`HistoryEntry.view`). Projection tiers therefore apply only at a
+move, never per request. A sliding window (no `trim_to_fraction`) moves at
+every request and keeps its old behaviour.
+
+**Records carry the window.** `export_records()` marks the window's first
+entry (`window_start`) and carries each fixed `view`; messages keep their
+`reasoning`, `lifetime` and `band`. `load_records()` restores them without
+re-cutting, so a flow rebuilt from records (a Durable Object waking up) sends
+byte-for-byte the request it would have sent. Records from before this change
+are cut once, as a new turn would.
+
+**Gateway.** `turn_notice_output` emits the notice with `lifetime="window"`
+and no `request_options`. On a last round the notice says tools are off; the
+request's settings stay the same, and a call made anyway is denied with a
+reason (then fails the turn, as before).
+
+**Proof.** `tests/flows/test_cache_stable_prompt.py`: across tool rounds and
+turns every request starts with the previous one; constants tagged `static`
+and `frozen` each get a breakpoint; a flow rebuilt from records sends the same
+request as one that never stopped.
+
+## 4. Tool errors the model can fix
+
+**What a failed call tells the model.** The tool message for a failed record
+reads, line by line: `Error: <why>`, then `To fix: <what to do instead>` when
+the tool said, then `The same call may work if made again.` when it may.
+
+**`ToolCallError`** (`elements/tool_use`) is what a tool raises for a failure
+the model can correct: `ToolCallError(why, fix=..., retryable=..., code=...)`.
+Any other exception still fails the call with its message. Arguments that do
+not fit a function's parameters fail as `InvalidArguments` with a fix; an
+unknown tool name fails with the list of tools to call instead.
+`ToolError.fix` carries the fix on the record.
+
+**Repeats.** The gateway counts each `(tool, error message)` failure in a
+turn. The notice variable `repeated` names the tools that failed the same way
+twice, and the default notice tells the model not to make that call again.
+`max_tool_failures` still turns tools off after that many failures.
+
+## 5. Messages with images and documents
+
+**`MessageModel.parts`** holds a message that is more than text: a list of
+text, image and document dicts built with `payloads.message.parts`
+(`text_part`, `image_part`, `document_part`). Each image or document has one
+source: `data` (base64), `url`, or `ref` (the host's name for a stored file).
+`content` stays the text view: the text parts and a bracketed line per image
+or document (`[Image: rash]`, `[Document: labs.pdf, 3 pages]`), which is what
+summaries, search, logs and token counts of text read.
+
+**Sending.** `message_to_chat_completion` turns parts into a chat-completions
+content list; the Anthropic backend reshapes it to `image` and `document`
+blocks (base64 or URL sources, in user turns and tool results), the OpenAI
+Responses backend to `input_image` and `input_file`. A system message carries
+text only. A `ref` is never sent: `LLMChatElement.media_resolver`
+(`async (part) -> {"data"} | {"url"}`) resolves refs on copies for each
+request, so the ledger and its records keep refs, not bytes. The same ref must
+give the same bytes, or the prompt cache misses from that message on.
+
+**Estimates.** An image counts as Anthropic's 28-pixel patches when its width
+and height are given (1,600 at most, and 1,600 when not given); a document
+3,000 per page (ten pages when not given). High on purpose: the budget holds
+before the turn.
+
+**In history.** Images and documents stay in place until the window moves;
+from then on an earlier turn shows their text lines (the move is when earlier
+turns may change). Parts are stored in records.
+
+## 6. Checkpoints: a note in front of the window
+
+**Why.** A fixed-start window that outgrows its limit used to be cut and what
+fell out was lost. Now the host can write a note on the conversation so far
+first, and the note stands in for what the cut leaves out. The note sits after
+the system prompt and the conversation's context (the `static` and `frozen`
+bands), so those stay cached across the cut; only the note and what follows
+are new.
+
+**History handler.**
+
+| Method | When | What it does |
+|---|---|---|
+| `plan_checkpoint(fraction=0.4, when_over=1.0, force=False)` | between turns | `CheckpointPlan` (new first entry, what falls out, turns kept) when the window has outgrown its limit; None while it fits |
+| `apply_checkpoint(note, plan)` | after the note is written | the note (a system message, band `note`) replaces any earlier note; the window starts at the plan; earlier entries are fixed as shown |
+| `note` | any time | the current note, or None |
+
+`get_context_payloads()` returns the note first, then the window. Records
+carry the note (`"note": true`). A turn that starts with the window still over
+its limit is cut as before (`trim_to_fraction`), with no note: the fallback
+when the host wrote none.
+
+**Anchoring.** A reply sent before the window last moved no longer anchors
+the window's size (it measured the old window); records mark the floor
+(`anchor_floor`). Without this the turn after a checkpoint would cut again.
+
+**`checkpoint_request(prefix, history, plan)`** builds the side request: the
+flow's prefix payloads, the window as last sent, and an instruction
+(`NOTE_INSTRUCTION`). Everything but the instruction repeats the last
+request, so the provider reads it from its cache.
+
+**`LLMChatElement.side_request(payloads, model=, max_tokens=, effort=)`**
+sends one request beside the conversation and returns the finished reply. It
+is not the conversation's next request (the cache check is untouched), not a
+reply of the active run, and not emitted on a port: the host reads its
+`usage` and pays for it. The same primitive writes the conversation's card.
+
+**Between turns.** `plan_checkpoint(fraction, when_over=0.8)` plans a cut
+once the window passes 80% of its limit, so a host that checkpoints after a
+turn settles keeps the next turn from ever reaching the plain cut.
+`LLMChatElement.last_request` is the conversation's last request as it
+arrived; `request_prefix(llm.last_request)` is its `static` and `frozen`
+messages, the part of the side request that repeats it.
+
+**Measuring the window.** A reply's reported input counts the whole request,
+not only the window, so a window sized from it (the G7 anchor) was cut early by
+about the size of the system prompt, context and tool schemas. The history
+handler's new `outside_tokens` (the host's estimate of what each request sends
+besides the window) is subtracted from an anchored size.
+
+**Safety.** A plan never cuts inside a turn: a window opens on a user message
+or the plan is None (a single turn bigger than the limit waits for the next
+turn's cut). A plan carries `made_at`, the history it was made on;
+`apply_checkpoint` raises `StaleCheckpoint` once an entry was added or left or
+the window moved, so a host racing a turn cannot apply a note that misses it.
+
+**Still in place.** The summary-candidate ports and `SummarizerElement` are
+unchanged; for a fixed-start window the checkpoint replaces them.

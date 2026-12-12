@@ -4,6 +4,8 @@ import json
 
 import pytest
 
+from pyllments.elements.llm_chat.http_chat_model import ProviderError
+
 from pyllments.elements.llm_chat.mock_chat_model import MockChatModel
 from pyllments.payloads import MessagePayload
 
@@ -64,9 +66,22 @@ def test_forced_write_card_still_plays_when_advertised():
 async def test_a_scripted_failure_raises_as_a_provider_would():
     model = MockChatModel(script=[{"error": "503 overloaded"}, "after"])
     failing = model.generate_response([_user("a")])
-    with pytest.raises(RuntimeError, match="503"):
+    with pytest.raises(ProviderError, match="503") as caught:
         async for _ in failing.model.aiter_events():
             pass
+    assert caught.value.phase == "request"
     recovered = model.generate_response([_user("b")])
     assert [e.type for e in [ev async for ev in recovered.model.aiter_events()]][-1] == "done"
 
+
+
+async def test_a_scripted_failure_can_come_after_output_began():
+    model = MockChatModel(script=[{"error": "overloaded", "kind": "overloaded", "after": "Half an"}])
+    failing = model.generate_response([_user("a")])
+    words = []
+    with pytest.raises(ProviderError) as caught:
+        async for event in failing.model.aiter_events():
+            if event.type == "token":
+                words.append(event.content_delta)
+    assert "".join(words) == "Half an"
+    assert caught.value.phase == "stream" and caught.value.kind == "overloaded"

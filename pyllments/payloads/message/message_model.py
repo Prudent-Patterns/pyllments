@@ -10,6 +10,7 @@ import param
 from pyllments.base.model_base import Model
 from pyllments.common.token_estimate import estimate_tokens
 from pyllments.runtime.loop_registry import LoopRegistry
+from pyllments.payloads.message.parts import check_parts, media_tokens, parts_text
 from pyllments.payloads.message.stream_events import MessageStreamEvent
 from pyllments.payloads.message.usage import Usage, UsageLine, normalize_usage, usage_from_counts
 
@@ -27,7 +28,24 @@ class MessageModel(Model):
         doc="Message role - matches OpenAI/LiteLLM format"
     )
 
-    content = param.String(default='', doc="Message content")
+    content = param.String(
+        default='',
+        doc=(
+            "Message content as text. A message with ``parts`` has their text view here: "
+            "its text parts and a bracketed line for each image or document."
+        ),
+    )
+
+    parts = param.List(
+        default=None,
+        allow_None=True,
+        item_type=dict,
+        doc=(
+            "The message as parts when it is more than text: text, image and document "
+            "dicts (``payloads.message.parts``). Backends send the parts; everything "
+            "else reads ``content``. None for a text-only message."
+        ),
+    )
 
     mode = param.Selector(
         objects=['atomic', 'stream'],
@@ -120,13 +138,27 @@ class MessageModel(Model):
     )
 
     lifetime = param.Selector(
-        objects=["durable", "turn"],
+        objects=["durable", "window"],
         default="durable",
         doc=(
-            "How long the model should see this message. 'durable' is history. 'turn' "
-            "lasts until the next user message starts a new turn, such as the gateway's "
-            "notice: it stays in place while the turn runs, so each request only appends, "
-            "and is never stored."
+            "How long the model should see this message. 'durable' is history. 'window' "
+            "stays where it arrived until the context window next moves (a checkpoint), "
+            "then leaves, such as the gateway's notice: requests between checkpoints only "
+            "append, so every provider's prompt cache keeps matching. It is exported with "
+            "the window's records, so a rebuilt window sends the same bytes."
+        ),
+    )
+
+    band = param.Selector(
+        objects=["static", "frozen", "note", "history"],
+        default="history",
+        doc=(
+            "Where this message sits in a prompt laid out by how often each part "
+            "changes, rarest first: 'static' is the same for every conversation (the "
+            "system prompt); 'frozen' is fixed when a conversation opens (its context); "
+            "'note' changes only at a checkpoint (the summary of what came before); "
+            "'history' only grows at its end. Backends mark the end of each of the first "
+            "three for their prompt cache."
         ),
     )
 
@@ -145,9 +177,9 @@ class MessageModel(Model):
         default=None,
         allow_None=True,
         doc=(
-            "Optional per-request LLM options carried with this message (e.g. "
-            "{'tool_choice': 'none'} on a last-round turn notice) so options travel "
-            "with the request payload rather than through a mutable side-channel (G5)."
+            "Optional per-request LLM options carried with this message, so options "
+            "travel with the request payload rather than through a mutable side-channel "
+            "(G5). A changed option such as tool_choice voids Anthropic's message cache."
         ),
     )
 
@@ -157,6 +189,10 @@ class MessageModel(Model):
         raw_usage = params.get("usage")
         if raw_usage is not None and not isinstance(raw_usage, Usage):
             params["usage"] = normalize_usage(raw_usage, item=params.get("model_name") or "")
+        if params.get("parts"):
+            params["parts"] = check_parts(params["parts"])
+            if not params.get("content"):
+                params["content"] = parts_text(params["parts"])
         super().__init__(**params)
         if params.get('loop', None) is None:
             params['loop'] = LoopRegistry.get_loop()
@@ -255,8 +291,14 @@ class MessageModel(Model):
         return usage.cached_input_tokens / usage.input_tokens
 
     def _estimate_own_tokens(self) -> int:
+        media = sum(media_tokens(part) for part in self.parts or () if part.get("type") != "text")
+        return media + self._estimate_text_tokens()
+
+    def _estimate_text_tokens(self) -> int:
         parts: list[str] = []
-        if self.content:
+        if self.parts:
+            parts.extend(part["text"] for part in self.parts if part.get("type") == "text")
+        elif self.content:
             parts.append(self.content)
         if self.tool_calls:
             parts.append(json.dumps(self.tool_calls))

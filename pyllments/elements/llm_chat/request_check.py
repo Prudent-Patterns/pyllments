@@ -2,9 +2,9 @@
 Whether each request only appended to the one before it.
 
 Every provider's prompt cache, and Anthropic's check on returned thinking,
-compare a request with the previous one from the start. A change inside a turn
-is a bug that silently costs money; at a turn's start, the history dropping the
-last turn's notices and reasoning is expected.
+compare a request with the previous one from the start. With a fixed-start
+window, a change anywhere but at a checkpoint (the window's start moving) is a
+bug that silently costs money.
 """
 
 from __future__ import annotations

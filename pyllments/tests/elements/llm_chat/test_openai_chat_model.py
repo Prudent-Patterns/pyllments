@@ -1,5 +1,7 @@
 import pytest
 
+from pyllments.elements.llm_chat.http_chat_model import ProviderError
+
 from pyllments.elements.llm_chat import OpenAIChatModel
 from pyllments.payloads.message import MessagePayload
 
@@ -162,8 +164,9 @@ async def test_a_failed_response_ends_the_stream_with_an_error(monkeypatch):
     _recording_post(monkeypatch, [events])
     reply = _model().generate_response([MessagePayload(role="user", content="Hi")])
 
-    with pytest.raises(ValueError, match="server_error"):
+    with pytest.raises(ProviderError, match="server_error") as caught:
         await reply.model.aget_message()
+    assert caught.value.kind == "server" and caught.value.phase == "stream"
 
 
 @pytest.mark.asyncio

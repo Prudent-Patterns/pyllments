@@ -152,9 +152,10 @@ async def test_the_round_after_the_budget_runs_without_tools():
     turn = await gateway.submit_message_async("look things up")
     events = [event async for event in turn.stream()]
 
-    # Once the budget is spent, every later request is made without tools.
-    assert [args.get("tool_choice") for args in llm.model.request_args] == [None, "none", "none"]
-    # The mock ignores tool_choice and calls again, so the fallback denial still applies.
+    # The settings never change between rounds (a changed tool_choice voids the
+    # prompt cache): the notice turns tools off, and a call made anyway is denied.
+    assert [args.get("tool_choice") for args in llm.model.request_args] == [None, None, None]
+    assert "answer the person in words now" in llm.model.requests[1][-1]["content"]
     denied = [e for e in events if e.type == "tool_results"][1]
     assert denied.tool_results[0]["status"] == "denied"
     assert events[-1].type == "done"
@@ -174,7 +175,7 @@ async def test_three_failed_calls_end_the_tool_rounds():
 
     results = next(e for e in events if e.type == "tool_results")
     assert [r["status"] for r in results.tool_results] == ["failed"] * 3
-    assert llm.model.request_args[1] == {"tool_choice": "none"}
+    assert "tool_choice" not in llm.model.request_args[1]
     assert "Error: Unknown tool: nope" in llm.model.requests[1][-2]["content"]
     assert llm.model.requests[1][-1]["content"].startswith("Tool round 2 of 6; failed calls 3 of 3.")
     assert events[-1].type == "done"
@@ -239,7 +240,10 @@ async def test_notices_stay_for_the_turn_and_leave_with_it():
 
     last_of_turn_one, turn_two = llm.model.requests[1], llm.model.requests[2]
     assert [m["content"] for m in last_of_turn_one if m["role"] == "system"][1:] == ["Round 1.", "Round 2."]
-    # The new turn keeps the conversation and drops the old turn's notices.
-    assert [m["role"] for m in turn_two] == ["system", "user", "assistant", "tool", "assistant", "user", "system"]
+    # The new turn repeats the last request, notices included, and only appends.
+    assert turn_two[: len(last_of_turn_one)] == last_of_turn_one
+    assert [m["role"] for m in turn_two] == [
+        "system", "user", "system", "assistant", "tool", "system", "assistant", "user", "system",
+    ]
     assert turn_two[-1]["content"] == "Round 1."
 

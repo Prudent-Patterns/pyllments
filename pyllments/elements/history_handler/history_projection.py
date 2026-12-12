@@ -40,6 +40,10 @@ class HistoryEntry:
     turn: int = 0
     # Arrival order, assigned by the ledger; the window's fixed start points at one.
     seq: int = 0
+    # How the model sees this entry, fixed when the window last moved (its tier,
+    # without reasoning); None shows the payload as it arrived.
+    view: Any = None
+    view_tokens: int = 0
 
 
 @dataclass

@@ -12,6 +12,7 @@ import json
 from typing import Any, Iterable
 
 from pyllments.payloads.message.message_payload import MessagePayload
+from pyllments.payloads.message.parts import has_media, to_wire_content
 
 
 def _wire_tool_call(tool_call: dict[str, Any]) -> dict[str, Any]:
@@ -35,7 +36,8 @@ def message_to_chat_completion(message: MessagePayload) -> dict[str, Any]:
     answers; a provider rejects one that does not.
     """
     model = message.model
-    entry: dict[str, Any] = {"role": model.role, "content": model.content}
+    content: Any = to_wire_content(model.parts) if has_media(model.parts) else model.content
+    entry: dict[str, Any] = {"role": model.role, "content": content}
     if model.role == "assistant" and model.tool_calls:
         entry["tool_calls"] = [_wire_tool_call(tc) for tc in model.tool_calls]
         if not model.content:

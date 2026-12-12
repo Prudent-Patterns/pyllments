@@ -52,20 +52,62 @@ class ToolResult:
 
 @dataclass
 class ToolError:
-    """Normalized tool execution error."""
+    """A tool call's failure as recorded on its record and read by the model.
+
+    ``message`` says why it failed in plain words; ``fix`` what to do instead
+    (valid values, the call to make first); ``retryable`` whether the same call
+    could work if made again.
+    """
 
     type: str
     message: str
     retryable: bool = False
     details: dict[str, Any] = field(default_factory=dict)
+    fix: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        error = {
             "type": self.type,
             "message": self.message,
             "retryable": self.retryable,
             "details": self.details,
         }
+        if self.fix:
+            error["fix"] = self.fix
+        return error
+
+
+class ToolCallError(Exception):
+    """Raised by a tool for a failure the model can correct.
+
+    The model reads ``why``, then ``fix`` if given, and whether the same call
+    could work again (``retryable``), and decides its next call from them.
+    """
+
+    def __init__(
+        self,
+        why: str,
+        *,
+        fix: str | None = None,
+        retryable: bool = False,
+        code: str = "ToolCallError",
+        details: dict[str, Any] | None = None,
+    ):
+        super().__init__(why)
+        self.why = why
+        self.fix = fix
+        self.retryable = retryable
+        self.code = code
+        self.details = dict(details or {})
+
+    def to_error(self) -> ToolError:
+        return ToolError(
+            type=self.code,
+            message=self.why,
+            retryable=self.retryable,
+            details=self.details,
+            fix=self.fix,
+        )
 
 
 class ToolAdapter(Protocol):

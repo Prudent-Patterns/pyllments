@@ -55,9 +55,10 @@ class ChatGatewayElement(Element):
     assistant_message_output : out
         The same reply, finished and sealed, once per round.
     turn_notice_output : out
-        System ``MessagePayload`` with ``lifetime="turn"`` emitted once per
-        round as its last arrival; carries ``request_options`` when tools are
-        turned off for that round.
+        System ``MessagePayload`` with ``lifetime="window"`` emitted once per
+        round as its last arrival. On a last round it says tools are off; the
+        request's settings stay the same, so the prompt cache keeps matching,
+        and a call made anyway is denied with a reason.
     tool_use_input : in
         ``ToolUsePayload`` from ``ToolUseElement.tool_use_output``.
     approved_tool_use_output : out
@@ -125,17 +126,11 @@ class ChatGatewayElement(Element):
         self.ports.add_output(name="turn_notice_output", pack_payload_callback=pack)
 
     async def _emit_turn_notice(self, turn_id: str) -> None:
-        """Tell the model where the turn stands before its next reply.
-
-        Per-request options (``{"tool_choice": "none"}`` on a last round) travel
-        on this notice payload so connection order never races (G5).
-        """
-        options = {"tool_choice": "none"} if self.model.next_round_is_last(turn_id) else None
+        """Tell the model where the turn stands before its next reply."""
         notice = MessagePayload(
             content=self.model.render_turn_notice(turn_id),
             role="system",
-            lifetime="turn",
-            request_options=options,
+            lifetime="window",
         )
         notice.finish()
         await self.ports.output["turn_notice_output"].stage_emit(payload=notice)

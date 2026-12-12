@@ -78,9 +78,6 @@ def parse_sse_line(line: str):
     return parsed if isinstance(parsed, dict) else None
 
 
-_TRANSIENT_MARKERS = ("429", "500", "502", "503", "504", "529", "overload", "timeout", "timed out",
-                      "capacity", "temporar", "unavailable", "rate limit", "too many requests")
-
 _CONTEXT_TOO_LONG_MARKERS = (
     "prompt is too long",
     "context_length_exceeded",
@@ -91,27 +88,145 @@ _CONTEXT_TOO_LONG_MARKERS = (
     "exceeds the context window",
 )
 
+# The provider's own error type, where its body names one (Anthropic, OpenAI).
+_KIND_BY_ERROR_TYPE = {
+    "overloaded_error": "overloaded",
+    "rate_limit_error": "rate_limited",
+    "rate_limit_exceeded": "rate_limited",
+    "api_error": "server",
+    "server_error": "server",
+    "timeout_error": "timeout",
+    "authentication_error": "auth",
+    "permission_error": "auth",
+    "invalid_request_error": "bad_request",
+    "not_found_error": "bad_request",
+    "request_too_large": "bad_request",
+}
 
-class ContextTooLongError(ValueError):
-    """Raised when a provider rejects a request because the prompt exceeds its context limit."""
+_RETRYABLE_KINDS = frozenset({"rate_limited", "overloaded", "server", "timeout", "network"})
+
+PROVIDER_ERROR_KINDS = (
+    "rate_limited",
+    "overloaded",
+    "server",
+    "timeout",
+    "network",
+    "bad_request",
+    "auth",
+    "context_too_long",
+    "refused",
+    "stalled",
+)
+
+
+class ProviderError(Exception):
+    """
+    A model provider call that failed, described for the code that decides what next.
+
+    ``kind`` is one of ``PROVIDER_ERROR_KINDS``. ``phase`` is ``"request"`` when it
+    failed before the first chunk arrived (nothing downstream has seen output, so a
+    retry is invisible) and ``"stream"`` after it. ``retryable`` says whether the
+    same request could succeed if sent again: the provider was busy, the line
+    dropped, or it timed out; never a bad request. Only a ``"request"``-phase
+    failure is retried by the transport; a ``"stream"`` one ends the run.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str,
+        status: int | None = None,
+        phase: str = "request",
+        retryable: bool | None = None,
+        body: Any = None,
+    ):
+        super().__init__(message)
+        if kind not in PROVIDER_ERROR_KINDS:
+            raise ValueError(f"Unknown provider error kind {kind!r}")
+        if phase not in ("request", "stream"):
+            raise ValueError(f"Unknown provider error phase {phase!r}")
+        self.kind = kind
+        self.status = status
+        self.phase = phase
+        self.retryable = kind in _RETRYABLE_KINDS if retryable is None else bool(retryable)
+        self.body = body
+
+    def in_stream(self) -> "ProviderError":
+        """The same failure, marked as having happened after output began."""
+        self.phase = "stream"
+        return self
+
+
+class ContextTooLongError(ProviderError, ValueError):
+    """The provider refused the request because the prompt passes its context window."""
+
+    def __init__(self, message: str, *, status: int | None = 400, body: Any = None):
+        super().__init__(message, kind="context_too_long", status=status, body=body)
 
 
 def is_context_too_long(payload: Any, status: int | None = None) -> bool:
     """Return True if an HTTP 400 provider error indicates the prompt exceeded the context window."""
-    if status is not None and status != 400:
+    if status is not None and status not in (400, 413):
         return False
     text = str(payload).lower()
     return any(marker in text for marker in _CONTEXT_TOO_LONG_MARKERS)
 
 
+def _error_type(payload: Any) -> str | None:
+    """The ``error.type`` (or ``code``) a provider put in its JSON error body."""
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if isinstance(error, dict):
+        found = error.get("type") or error.get("code")
+        return str(found) if found else None
+    if isinstance(error, str):
+        return error
+    found = payload.get("type") if payload.get("type") != "error" else None
+    return str(found) if found else None
+
+
+def error_kind(payload: Any, status: int | None) -> str:
+    """Classify a provider error by its HTTP status, then the error type its body names."""
+    if is_context_too_long(payload, status):
+        return "context_too_long"
+    by_type = _KIND_BY_ERROR_TYPE.get(_error_type(payload) or "")
+    if by_type is not None:
+        return by_type
+    if status is None:
+        return "server"
+    if status == 429:
+        return "rate_limited"
+    if status in (503, 529):
+        return "overloaded"
+    if status in (408, 504):
+        return "timeout"
+    if status >= 500:
+        return "server"
+    if status in (401, 403):
+        return "auth"
+    return "bad_request"
+
+
+def provider_error(label: str, payload: Any, status: int | None = None, *, phase: str = "request") -> ProviderError:
+    """The ProviderError for an HTTP error response, or an error event inside a stream."""
+    prefix = f"{label} ({status})" if status is not None else label
+    message = f"{prefix}: {payload}"
+    kind = error_kind(payload, status)
+    if kind == "context_too_long":
+        error: ProviderError = ContextTooLongError(message, status=status, body=payload)
+    else:
+        error = ProviderError(message, kind=kind, status=status, body=payload)
+    error.phase = phase
+    return error
+
+
 def is_transient(exc: BaseException) -> bool:
-    """A failure worth one more try: the provider was busy or the line dropped, not a bad request."""
-    if isinstance(exc, ContextTooLongError):
-        return False
-    text = str(exc).lower()
-    if "400" in text or "bad request" in text or "validation" in text or "401" in text or "403" in text:
-        return False
-    return any(marker in text for marker in _TRANSIENT_MARKERS)
+    """Worth sending again: a retryable provider failure from before any output."""
+    if isinstance(exc, ProviderError):
+        return exc.retryable and exc.phase == "request"
+    return isinstance(exc, (ConnectionError, OSError)) and not isinstance(exc, TimeoutError)
 
 
 def js_bytes(value: Any) -> bytes:
@@ -186,7 +301,12 @@ class HttpChatModel(Model):
         try:
             return await asyncio.wait_for(coro, timeout=float(timeout))
         except asyncio.TimeoutError as exc:
-            raise TimeoutError(f"{self.error_label}: {label} after {timeout}s") from exc
+            stalled = label == "stream stalled"
+            raise ProviderError(
+                f"{self.error_label}: {label} after {timeout}s",
+                kind="stalled" if stalled else "timeout",
+                phase="stream" if stalled else "request",
+            ) from exc
 
     async def _iter_with_idle_timeout(
         self, events: AsyncIterator[Any], *, stream_idle_timeout: Any = _UNSET
@@ -214,13 +334,11 @@ class HttpChatModel(Model):
                     pass
 
     def _raise_http_error(self, payload: Any, status: int | None = None) -> None:
-        prefix = self.error_label
-        if status is not None:
-            prefix = f"{prefix} ({status})"
-        message = f"{prefix}: {payload}"
-        if is_context_too_long(payload, status):
-            raise ContextTooLongError(message)
-        raise ValueError(message)
+        raise provider_error(self.error_label, payload, status)
+
+    def _stream_error(self, payload: Any) -> ProviderError:
+        """An error event the provider sent after the stream began."""
+        return provider_error(f"{self.error_label} mid-stream", payload, phase="stream")
 
     async def _iter_response_lines(
         self, response, *, stream_idle_timeout: Any = _UNSET
@@ -239,11 +357,21 @@ class HttpChatModel(Model):
         buffer = ""
         try:
             while True:
-                chunk = await self._await_with_timeout(
-                    reader.read(),
-                    idle_limit,
-                    "stream stalled",
-                )
+                try:
+                    chunk = await self._await_with_timeout(
+                        reader.read(),
+                        idle_limit,
+                        "stream stalled",
+                    )
+                except ProviderError:
+                    raise
+                except Exception as exc:
+                    # The line dropped after the reply began (a JS read error on Workers).
+                    raise ProviderError(
+                        f"{self.error_label}: connection lost mid-stream: {exc}",
+                        kind="network",
+                        phase="stream",
+                    ) from exc
                 done = bool(getattr(chunk, "done", False))
                 value = getattr(chunk, "value", None)
                 if value is not None:
@@ -286,16 +414,22 @@ class HttpChatModel(Model):
     ):
         fb_limit = self._effective_first_byte_timeout(first_byte_timeout)
         idle_limit = self._effective_stream_idle_timeout(stream_idle_timeout)
-        response = await self._await_with_timeout(
-            fetch(
-                url,
-                method="POST",
-                headers=headers,
-                body=json.dumps(body),
-            ),
-            fb_limit,
-            "first-byte timeout",
-        )
+        try:
+            response = await self._await_with_timeout(
+                fetch(
+                    url,
+                    method="POST",
+                    headers=headers,
+                    body=json.dumps(body),
+                ),
+                fb_limit,
+                "first-byte timeout",
+            )
+        except ProviderError:
+            raise
+        except Exception as exc:
+            # The Workers fetch rejects with a JS error when the connection fails.
+            raise ProviderError(f"{self.error_label}: {exc}", kind="network") from exc
         status = int(getattr(response, "status", 0) or 0)
         if status >= 400:
             text = await response.text()
@@ -336,7 +470,15 @@ class HttpChatModel(Model):
                     return int(response.status), response.read().decode("utf-8")
             except urllib.error.HTTPError as exc:
                 err_body = exc.read().decode("utf-8", errors="replace")
-                self._raise_http_error(err_body, exc.code)
+                try:
+                    parsed: Any = json.loads(err_body) if err_body else err_body
+                except json.JSONDecodeError:
+                    parsed = err_body
+                self._raise_http_error(parsed, exc.code)
+            except urllib.error.URLError as exc:
+                raise ProviderError(
+                    f"{self.error_label}: {exc.reason}", kind="network"
+                ) from exc
 
         _status, text = await self._await_with_timeout(
             asyncio.to_thread(_call),

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from pyllments.elements.chat_gateway import ChatGatewayElement
+from pyllments.elements.llm_chat.http_chat_model import ProviderError, provider_error
 from pyllments.elements.context_builder import ContextBuilderElement
 from pyllments.elements.history_handler import HistoryHandlerElement
 from pyllments.elements.llm_chat import LLMChatElement
@@ -155,7 +156,7 @@ async def test_atomic_structured_flow_and_immediate_provider_error():
     # Now fail the provider coroutine: the run must end immediately, not hang for 120s.
     def failing_response(_messages):
         async def boom():
-            raise ValueError("Anthropic request failed (503): overloaded")
+            raise provider_error("Anthropic request failed", "overloaded", 503)
 
         return MessagePayload(role="assistant", mode="atomic", message_coroutine=boom())
 
@@ -168,6 +169,8 @@ async def test_atomic_structured_flow_and_immediate_provider_error():
     assert outcome_err.status == "error"
     assert outcome_err.reason == "provider_error"
     assert "503" in (outcome_err.error or "")
+    assert isinstance(outcome_err.cause, ProviderError)
+    assert outcome_err.cause.kind == "overloaded"
 
 
 @pytest.mark.asyncio
@@ -235,7 +238,7 @@ async def test_flow_busy_and_new_message_cancels_running_run():
 
 @pytest.mark.asyncio
 async def test_shape_controls_tool_rounds_effort_max_tokens_and_clears_tool_choice():
-    """RunShape drives tool_rounds=0 -> tool_choice='none' and clears it on the next run."""
+    """RunShape bounds each run; tools are turned off by the notice, never by tool_choice."""
     async def ping(x: str) -> dict:
         """Ping."""
         return {"pong": x}
@@ -255,9 +258,10 @@ async def test_shape_controls_tool_rounds_effort_max_tokens_and_clears_tool_choi
     args0 = llm.model.request_args[0]
     assert args0["max_tokens"] == 321
     assert args0["output_config"] == {"effort": "low"}
-    assert args0["tool_choice"] == "none"
+    assert "tool_choice" not in args0
+    assert "answer the person in words now" in llm.model.requests[0][-1]["content"]
 
-    # Next run has tool_rounds=3 and OpenAI model effort: tool_choice must be cleared, element unmutated.
+    # Next run has tool_rounds=3 and OpenAI model effort; the element stays unmutated.
     run1 = flow.start(
         "Use tools if needed",
         shape=RunShape(model="openai/gpt-6-luna", effort="medium", max_tokens=777, tool_rounds=3),
@@ -373,12 +377,12 @@ async def test_flow_records_and_load_preserves_tokens_usage_anchor_and_repairs_p
     assert (await asyncio.wait_for(run1.done(), timeout=3)).status == "done"
 
     records = flow1.records()
-    # Turn notices (lifetime="turn") are excluded from cached records.
-    assert len(records) == 2
+    # The turn notice (lifetime="window") is a record too, so a rebuilt window matches.
+    assert [r["payload_data"]["role"] for r in records] == ["user", "system", "assistant"]
     assert all(r["raw_token_count"] > 0 for r in records)
     from pyllments.payloads.message.usage import Usage
 
-    saved_usage = Usage.from_dict(records[1]["payload_data"]["usage"])
+    saved_usage = Usage.from_dict(records[2]["payload_data"]["usage"])
     assert saved_usage.input_tokens == 1000
     assert saved_usage.output_tokens == 25
 

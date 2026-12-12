@@ -22,6 +22,7 @@ class MessagePayload(Payload):
         return MessagePayload(
             role=model.role,
             content=model.content,
+            parts=[dict(part) for part in model.parts] if model.parts else None,
             tool_calls=[dict(call) for call in model.tool_calls],
             tool_call_id=model.tool_call_id,
             tool_name=model.tool_name,
@@ -31,8 +32,31 @@ class MessagePayload(Payload):
             tokens_source=model.tokens_source,
             model_name=model.model_name,
             lifetime=model.lifetime,
+            band=model.band,
             mode='atomic',
         )
+
+    def with_parts(self, parts: list[dict] | None) -> MessagePayload:
+        """A finished copy of this message with other parts and the same text view."""
+        model = self.model
+        copy = MessagePayload(
+            role=model.role,
+            content=model.content,
+            parts=parts,
+            tool_calls=[dict(call) for call in model.tool_calls],
+            tool_call_id=model.tool_call_id,
+            tool_name=model.tool_name,
+            timestamp=model.timestamp,
+            usage=model.usage,
+            tokens=model.tokens,
+            tokens_source=model.tokens_source,
+            model_name=model.model_name,
+            reasoning=model.reasoning,
+            lifetime=model.lifetime,
+            band=model.band,
+            mode='atomic',
+        )
+        return copy
 
     @property
     def finished(self) -> bool:

@@ -24,7 +24,6 @@ from pyllments.runtime.run import (
     RunEvent,
     RunOutcome,
     RunShape,
-    classify_error_reason,
 )
 
 if TYPE_CHECKING:
@@ -326,7 +325,8 @@ class Flow:
                         if event.usage is not None:
                             run.record_round_usage(step_round, event.usage)
                         err_msg = str(event.error or "turn_error")
-                        run.fail(err_msg, reason=classify_error_reason(err_msg))
+                        raw = getattr(event, "raw", None)
+                        run.fail(raw if isinstance(raw, BaseException) else err_msg)
                         return
                     elif event.type == "cancelled":
                         step_round = event.round_index if event.round_index is not None else round_index

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from pyllments.runtime.loop_registry import LoopRegistry
 
 from .signature_schema import parameters_schema, validate_arguments
-from .tool_adapter import ToolResult, ToolSpec
+from .tool_adapter import ToolCallError, ToolResult, ToolSpec
 from .tool_invocation_context import ToolCancelled
 
 if TYPE_CHECKING:
@@ -142,13 +142,20 @@ class FunctionToolAdapter:
         func = self._functions.get(tool_name)
         if func is None:
             raise KeyError(f"Unknown function tool: {tool_name}")
-        kwargs = validate_arguments(self._schemas[tool_name], parameters)
+        try:
+            kwargs = validate_arguments(self._schemas[tool_name], parameters)
+        except ValueError as exc:
+            raise ToolCallError(
+                f"The arguments do not fit {tool_name}: {exc}",
+                fix="Call it again with arguments that match its parameters.",
+                code="InvalidArguments",
+            ) from exc
         if self._accepts_context.get(tool_name) and context is not None:
             kwargs["context"] = context
         try:
             # Sync tools run inline on the event loop; keep them lightweight/non-blocking.
             result = await func(**kwargs) if asyncio.iscoroutinefunction(func) else func(**kwargs)
-        except ToolCancelled:
+        except (ToolCancelled, ToolCallError):
             raise
         except Exception as exc:
             raise RuntimeError(str(exc)) from exc

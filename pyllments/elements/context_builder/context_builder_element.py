@@ -145,7 +145,8 @@ class ContextBuilderElement(Element):
           (default False), and 'callback' (may be async) to transform the
           payload on arrival.
         - Constants (name ends with '_constant' or kind='constant'): 'role' and
-          'message'.
+          'message', and optionally 'band' (``MessageModel.band``: 'static',
+          'frozen' or 'note' marks where the prompt cache may break).
         - Templates (name ends with '_template' or kind='template'): 'role' and
           'template' (Jinja2). Define templates after the ports they reference.
 
@@ -256,7 +257,11 @@ class ContextBuilderElement(Element):
 
         if kind == 'constant':
             item.role = config.get('role', 'user')
-            item.constant_payload = MessagePayload(content=config.get('message', ''), role=item.role)
+            item.constant_payload = MessagePayload(
+                content=config.get('message', ''),
+                role=item.role,
+                band=config.get('band', 'history'),
+            )
         elif kind == 'template':
             item.role = config.get('role', 'system')
             item.template_str = config.get('template', '')

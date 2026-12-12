@@ -11,6 +11,7 @@ from pyllments.elements.llm_chat.mock_chat_model import MockChatModel
 from pyllments.elements.llm_chat.model_routing import route_model
 from pyllments.elements.llm_chat.proposed_tool_use import proposed_tool_use_from_message
 from pyllments.elements.llm_chat.request_check import RequestTracker
+from pyllments.payloads.message.parts import resolve_parts
 from pyllments.runtime.scheduler import schedule_task
 
 if TYPE_CHECKING:
@@ -52,6 +53,15 @@ class LLMChatElement(Element):
             "built, e.g. {'anthropic': {'api_key': ...}, 'cloudflare': {'ai_binding': ...}}."
         ))
     generate_content_on_emit = param.Boolean(default=False, doc="Whether to generate and populate the full message content before emitting it")
+    media_resolver = param.Callable(
+        default=None,
+        doc=(
+            "``async (part) -> source`` for an image or document part whose source is a "
+            "``ref``: returns ``{'data': base64}`` or ``{'url': ...}``. Called for each "
+            "request, so the ledger keeps refs and the bytes are fetched only to send; "
+            "the same ref must give the same bytes or the prompt cache misses."
+        ),
+    )
 
     def __init__(self, **params):
         super().__init__(**params)
@@ -73,7 +83,7 @@ class LLMChatElement(Element):
         self._tools_input_setup()
 
     def _extract_model_params(self, params: dict) -> dict:
-        element_param_names = {'backend', 'generate_content_on_emit', 'provider_params'}
+        element_param_names = {'backend', 'generate_content_on_emit', 'provider_params', 'media_resolver'}
         return {
             key: value
             for key, value in params.items()
@@ -206,9 +216,12 @@ class LLMChatElement(Element):
 
     def _model_for_run(self, run):
         """Select (and cache) the backend model for ``run.shape.model`` without mutating ``self.model``."""
-        if run is None or not run.shape.model or self.backend != 'auto':
+        return self._model_named(run.shape.model if run is not None else None)
+
+    def _model_named(self, name: str | None):
+        if not name or self.backend != 'auto':
             return self.model
-        requested = str(run.shape.model)
+        requested = str(name)
         cached = self._backend_cache.get(requested)
         if cached is None:
             params = {**self._model_init_params, 'model_name': requested}
@@ -235,7 +248,8 @@ class LLMChatElement(Element):
                 # It's already a list
                 payloads = payload
 
-            # Directly generate and emit response from all incoming payloads
+            self._last_request = list(payloads)
+            payloads = await self._resolve_media(payloads)
             response = self._generate_with_options(payloads)
             if self.generate_content_on_emit:
                 # Populate the message content before emitting
@@ -250,6 +264,66 @@ class LLMChatElement(Element):
             unpack_payload_callback=unpack,
             payload_type=Union[MessagePayload, List[Union[MessagePayload, ToolUsePayload]]]
         )
+
+    @property
+    def last_request(self) -> list:
+        """The payloads of the conversation's last request, as they arrived.
+
+        What a side request repeats to be read from the provider's cache
+        (``checkpoint.request_prefix``).
+        """
+        return list(getattr(self, '_last_request', None) or [])
+
+    async def side_request(
+        self,
+        payloads: list,
+        *,
+        model: str | None = None,
+        max_tokens: int | None = None,
+        effort: str | None = None,
+    ) -> MessagePayload:
+        """One request beside the conversation, answered in full: a checkpoint note, a card.
+
+        It goes to the same backend with the same tools, so a prompt that repeats
+        the conversation's last request is read from the provider's cache. It is not
+        the conversation's next request (the cache check is untouched), not a reply
+        of the active run and not emitted on any port: the caller reads its
+        ``usage`` and pays for it.
+        """
+        payloads = await self._resolve_media(list(payloads))
+        target_model = self._model_named(model)
+        base = dict(getattr(target_model, 'model_args', None) or {})
+        effective = dict(base)
+        if max_tokens is not None:
+            effective['max_tokens'] = int(max_tokens)
+        if effort:
+            backend_label = type(target_model).__name__.lower().replace('chatmodel', '')
+            effective = apply_effort_arg(
+                backend_label, model or getattr(target_model, 'model_name', '') or '', effort, effective,
+            )
+        changed_args = effective != base
+        if changed_args:
+            target_model.model_args = effective
+        try:
+            response = target_model.generate_response(payloads)
+        finally:
+            if changed_args:
+                target_model.model_args = base
+        await response.model.aget_message()
+        return response
+
+    async def _resolve_media(self, payloads: list) -> list:
+        """Copies of the messages whose parts name stored files, with those files resolved."""
+        resolved = []
+        for payload in payloads:
+            model = getattr(payload, 'model', None)
+            parts = getattr(model, 'parts', None)
+            if isinstance(payload, MessagePayload) and parts and any(
+                'ref' in (part.get('source') or {}) for part in parts
+            ):
+                payload = payload.with_parts(await resolve_parts(parts, self.media_resolver))
+            resolved.append(payload)
+        return resolved
 
     def _generate_with_options(self, payloads, *, request_options: dict | None = None):
         """Call the backend, merging run shape + per-request options for this call only.

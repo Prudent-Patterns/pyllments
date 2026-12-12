@@ -8,6 +8,7 @@ import param
 
 from pyllments.base.model_base import Model
 from pyllments.payloads import MessagePayload, StructuredPayload, ToolUsePayload
+from pyllments.payloads.message.parts import has_media
 from pyllments.payloads.structured.summary_contract import (
     build_summary_request,
     is_summary_artifact,
@@ -27,11 +28,14 @@ from .history_projection import (
     resolve_tier_interval,
     validate_tool_pairs,
 )
+from .checkpoint import CheckpointPlan, StaleCheckpoint
 from .history_store import (
     HistoryRecord,
     HistoryStore,
     SQLiteHistoryStore,
+    dict_to_payload,
     new_entry_id,
+    payload_to_dict,
     payload_to_record,
     record_to_payload,
 )
@@ -59,6 +63,15 @@ class HistoryHandlerModel(Model):
         default=16000,
         bounds=(0, None),
         doc="Max projected tokens emitted on context_output.",
+    )
+    outside_tokens = param.Integer(
+        default=0,
+        bounds=(0, None),
+        doc=(
+            "What each request sends besides this window (system prompt, context, "
+            "tool schemas), estimated. A provider's reported input counts the whole "
+            "request, so a window sized from it (the G7 anchor) subtracts this."
+        ),
     )
     projection_tiers = param.Dict(
         default=None,
@@ -106,7 +119,10 @@ class HistoryHandlerModel(Model):
         self._sync_tasks: set[asyncio.Task[Any]] = set()
         self._next_seq = 0
         self._window_start_seq = 0
+        self._anchor_floor_seq = 0
+        self._note: Optional[HistoryEntry] = None
         self._turn = 0
+        self._loading = False
         self._store_load_task = None
         self._context_limit_getter = None
         self._active_model_getter = None
@@ -218,11 +234,28 @@ class HistoryHandlerModel(Model):
         return max(int(self.history_token_limit), ctx * 2) if self._context_limit_getter is not None else int(self.history_token_limit)
 
     def export_records(self) -> List[dict[str, Any]]:
-        """Serialize non-ephemeral ledger entries (with tokens & usage) for Flow cache storage."""
+        """Serialize the ledger (with tokens and usage) for Flow cache storage.
+
+        The window's state travels with it: the first entry in the window carries
+        ``window_start``, and an entry the window shows differently carries its
+        ``view``, so a ledger loaded from these records sends the same bytes.
+        """
         exported: List[dict[str, Any]] = []
+        if self._note is not None:
+            note = payload_to_dict(
+                self._note.payload,
+                entry_id=self._note.entry_id,
+                raw_token_count=self._note.raw_token_count,
+            )
+            note["note"] = True
+            exported.append(note)
+        # The floor's own entry may have left at the move: the newest before it
+        # marks the same place.
+        floor_seq = max(
+            (entry.seq for entry in self.history if entry.seq <= self._anchor_floor_seq),
+            default=None,
+        )
         for entry in self.history:
-            if _lives_for_turn(entry.payload):
-                continue
             record = payload_to_record(
                 entry.entry_id,
                 entry.payload,
@@ -232,17 +265,24 @@ class HistoryHandlerModel(Model):
             )
             if record is None:
                 continue
-            exported.append(
-                {
-                    "entry_id": record.entry_id,
-                    "timestamp": record.timestamp,
-                    "payload_type": record.payload_type,
-                    "payload_data": record.payload_data,
-                    "raw_token_count": record.raw_token_count,
-                    "summarized": record.summarized,
-                    "metadata": dict(record.metadata or {}),
-                }
-            )
+            item = {
+                "entry_id": record.entry_id,
+                "timestamp": record.timestamp,
+                "payload_type": record.payload_type,
+                "payload_data": record.payload_data,
+                "raw_token_count": record.raw_token_count,
+                "summarized": record.summarized,
+                "metadata": dict(record.metadata or {}),
+            }
+            if entry.seq == self._window_start_seq:
+                item["window_start"] = True
+            if entry.seq == floor_seq:
+                item["anchor_floor"] = True
+            if entry.view is not None:
+                item["view"] = payload_to_dict(
+                    entry.view, entry_id=entry.entry_id, raw_token_count=entry.view_tokens
+                )
+            exported.append(item)
         return exported
 
     def validate_tool_pairs(self) -> None:
@@ -267,7 +307,32 @@ class HistoryHandlerModel(Model):
         self._last_summary_candidate_entry_ids.clear()
 
         entries: List[HistoryEntry] = []
+        window_start_id: Optional[str] = None
+        anchor_floor_id: Optional[str] = None
+        views: dict[str, tuple[Any, int]] = {}
+        self._note = None
+        self._anchor_floor_seq = 0
         for raw in records or []:
+            if isinstance(raw, dict) and raw.get("note"):
+                note = dict_to_payload(raw)
+                self._note = HistoryEntry(
+                    payload=note,
+                    raw_token_count=int(raw.get("raw_token_count") or payload_token_count(note, self.tokenizer_model)),
+                    timestamp=float(raw.get("timestamp") or 0.0),
+                    entry_id=str(raw.get("entry_id") or new_entry_id()),
+                )
+                continue
+            if isinstance(raw, dict):
+                if raw.get("anchor_floor"):
+                    anchor_floor_id = str(raw.get("entry_id") or "")
+                if raw.get("window_start"):
+                    window_start_id = str(raw.get("entry_id") or "")
+                if raw.get("view"):
+                    view = dict_to_payload(raw["view"])
+                    views[str(raw.get("entry_id") or "")] = (
+                        view,
+                        int(raw["view"].get("raw_token_count") or payload_token_count(view, self.tokenizer_model)),
+                    )
             if isinstance(raw, HistoryRecord):
                 record = raw
             elif isinstance(raw, dict):
@@ -315,8 +380,24 @@ class HistoryHandlerModel(Model):
                     repair_stats["synthesized_results"],
                     repair_stats["dropped_orphans"],
                 )
-        for entry in entries:
-            self._append_to_memory(entry, persist=False)
+        self._loading = True
+        try:
+            for entry in entries:
+                self._append_to_memory(entry, persist=False)
+        finally:
+            self._loading = False
+        for entry in self.history:
+            if entry.entry_id in views:
+                entry.view, entry.view_tokens = views[entry.entry_id]
+        start = next((entry for entry in self.history if entry.entry_id == window_start_id), None)
+        floor = next((entry for entry in self.history if entry.entry_id == anchor_floor_id), None)
+        if floor is not None:
+            self._anchor_floor_seq = floor.seq
+        if start is not None:
+            self._window_start_seq = start.seq
+        elif self.history:
+            # Records from before the window was exported: cut it once, as a new turn would.
+            self._move_window_start()
         self.param.trigger("history")
         return repair_stats
 
@@ -351,15 +432,13 @@ class HistoryHandlerModel(Model):
         entry.seq = self._next_seq
         self.history.append(entry)
         self.history_token_count += entry.raw_token_count
-        if starts_turn:
+        if starts_turn and not self._loading:
             self._move_window_start()
 
         if persist and self._history_store is not None and not self._managed_by_flow:
             for deleted in deleted_entries:
-                if not _lives_for_turn(deleted.payload):
-                    self._pending_delete_ids.append(deleted.entry_id)
-            # A turn-lifetime message is never stored.
-            record = None if _lives_for_turn(entry.payload) else payload_to_record(
+                self._pending_delete_ids.append(deleted.entry_id)
+            record = payload_to_record(
                 entry.entry_id,
                 entry.payload,
                 entry.raw_token_count,
@@ -424,12 +503,8 @@ class HistoryHandlerModel(Model):
         self.param.trigger("history")
 
     def _start_turn(self):
-        """A user message starts a turn: the last turn's turn-lifetime messages leave."""
+        """A user message starts a turn; nothing earlier changes until the window moves."""
         self._turn += 1
-        kept = deque(entry for entry in self.history if not _lives_for_turn(entry.payload))
-        if len(kept) != len(self.history):
-            self.history = kept
-            self.history_token_count = sum(entry.raw_token_count for entry in kept)
 
     def load_message(self, message: MessagePayload):
         self.load_entries([message])
@@ -465,6 +540,13 @@ class HistoryHandlerModel(Model):
         entry_index: int,
         remaining_budget: Optional[int],
     ) -> tuple[Any, int]:
+        if self.trim_to_fraction is not None:
+            # A fixed-start window shows each entry as it was fixed at the last move.
+            if entry.view is not None:
+                return entry.view, entry.view_tokens
+            return entry.payload, entry.raw_token_count
+        # A sliding window moves at every request, so earlier turns are shown as
+        # their tier and without reasoning each time.
         interval = resolve_tier_interval(token_distance, self._effective_tier_intervals())
         ctx = ProjectionContext(
             tier_start=interval.start,
@@ -475,6 +557,8 @@ class HistoryHandlerModel(Model):
             remaining_context_budget=remaining_budget,
         )
         projected = project_payload(entry.payload, interval, ctx)
+        if entry.turn < self._turn and isinstance(projected, MessagePayload) and projected.model.reasoning:
+            projected = projected.without_reasoning()
         # Unchanged by its tier, the payload was counted when it entered the ledger.
         if projected is entry.payload:
             return projected, entry.raw_token_count
@@ -530,16 +614,26 @@ class HistoryHandlerModel(Model):
         return projected_entries
 
     def _window_prompt_size(self, projected_newest_first: List[tuple[HistoryEntry, Any, int]]) -> int:
-        """Compute window prompt size using the G7 anchor rule (last real usage + delta since)."""
-        chronological = [proj for _, proj, _ in reversed(projected_newest_first)]
-        size, mode = prompt_size(
-            chronological,
-            model=self._effective_active_model(),
-            tokenizer_model=self.tokenizer_model,
+        """Window prompt size by the G7 anchor rule (last real usage + delta since).
+
+        Only a reply sent after the window last moved anchors; before that, and
+        without one, the size is the sum of the shown entries and the note.
+        """
+        chronological = list(reversed(projected_newest_first))
+        fresh = next(
+            (index for index, (entry, _, _) in enumerate(chronological) if entry.seq > self._anchor_floor_seq),
+            None,
         )
-        if mode == "anchored":
-            return size
-        return sum(tokens for _, _, tokens in projected_newest_first)
+        if fresh is not None:
+            size, mode = prompt_size(
+                [proj for _, proj, _ in chronological[fresh:]],
+                model=self._effective_active_model(),
+                tokenizer_model=self.tokenizer_model,
+            )
+            if mode == "anchored":
+                return max(0, size - self.outside_tokens)
+        note_tokens = self._note.raw_token_count if self._note is not None else 0
+        return note_tokens + sum(tokens for _, _, tokens in projected_newest_first)
 
     def _select_fixed_start_window(self) -> List[tuple[HistoryEntry, Any]]:
         """Everything from the window's fixed start; a tighter per-run limit slices without mutating it."""
@@ -579,19 +673,33 @@ class HistoryHandlerModel(Model):
         """
         At a turn's start, cut a window that has outgrown the base limit (using G7 anchor).
 
-        Per-run ``RunShape.history_tokens`` tighter than ``context_token_limit``
-        is applied read-only in ``_select_fixed_start_window`` so it never
-        permanently drops history for later runs.
+        The fallback when the host wrote no checkpoint: the window is cut to
+        ``trim_to_fraction`` and what falls out is simply dropped. Per-run
+        ``RunShape.history_tokens`` tighter than ``context_token_limit`` is applied
+        read-only in ``_select_fixed_start_window`` so it never permanently drops
+        history for later runs.
         """
         if self.trim_to_fraction is None or self.context_token_limit <= 0:
             return
+        seq = self._cut_seq(self.trim_to_fraction)
+        if seq is not None:
+            self._set_window_start(seq)
+
+    def _current_window_size(self) -> int:
+        window = [entry for entry in self.history if entry.seq >= self._window_start_seq]
+        return self._window_prompt_size(self._project_newest_first(window))
+
+    def _cut_seq(self, fraction: float, *, when_over: float = 1.0, force: bool = False) -> Optional[int]:
+        """Where the window would start if cut to ``fraction`` of its limit, opening on a
+        user message; None while it is within ``when_over`` of its limit (unless
+        ``force``) or cannot shrink."""
         window = [entry for entry in self.history if entry.seq >= self._window_start_seq]
         newest_first = self._project_newest_first(window)
         current_size = self._window_prompt_size(newest_first)
-        if current_size <= self.context_token_limit:
-            return
+        if current_size <= self.context_token_limit * when_over and not force:
+            return None
 
-        target = self.context_token_limit * self.trim_to_fraction
+        target = self.context_token_limit * fraction
         raw_total = sum(tokens for _, _, tokens in newest_first)
         if raw_total == 0:
             # Anchored overflow with zero raw estimate: advance past at least one turn.
@@ -599,12 +707,10 @@ class HistoryHandlerModel(Model):
                 (i for i in range(1, len(window)) if _is_user_message(window[i].payload)),
                 None,
             )
-            if next_user is not None:
-                self._window_start_seq = window[next_user].seq
-            return
+            return window[next_user].seq if next_user is not None else None
         scale = (current_size / raw_total) if current_size > raw_total else 1.0
         kept = 0
-        total = 0.0
+        total = float(self._note.raw_token_count) if self._note is not None else 0.0
         for _, _, tokens in newest_first:
             eff = tokens * scale
             if kept and total + eff > target:
@@ -624,9 +730,124 @@ class HistoryHandlerModel(Model):
                     if tokens_from_there <= self.context_token_limit:
                         user_start = index
                     break
-        if user_start is not None:
-            start = user_start
-        self._window_start_seq = window[start].seq
+        if user_start is None:
+            # A window opens on a user message or not at all: a turn bigger than the
+            # limit is cut when the next user message starts a turn.
+            return None
+        seq = window[user_start].seq
+        return seq if seq != self._window_start_seq else None
+
+    def plan_checkpoint(
+        self, fraction: float = 0.4, *, when_over: float = 1.0, force: bool = False
+    ) -> Optional[CheckpointPlan]:
+        """Where a checkpoint would cut the window to ``fraction`` of its limit.
+
+        None while the window is within ``when_over`` of its limit (unless
+        ``force``): a host that checkpoints between turns asks with, say, 0.8, so
+        the next turn never reaches the plain cut. The host writes a note covering
+        what the cut leaves out, then calls :meth:`apply_checkpoint`.
+        """
+        if self.trim_to_fraction is None or self.context_token_limit <= 0:
+            return None
+        seq = self._cut_seq(fraction, when_over=when_over, force=force)
+        if seq is None:
+            return None
+        window = [entry for entry in self.history if entry.seq >= self._window_start_seq]
+        dropped = [entry for entry in window if entry.seq < seq]
+        kept = [entry for entry in window if entry.seq >= seq]
+        return CheckpointPlan(
+            made_at=self._ledger_mark(),
+            start_seq=seq,
+            dropped_entries=len(dropped),
+            dropped_tokens=sum(entry.raw_token_count for entry in dropped),
+            kept_turns=sum(1 for entry in kept if _is_user_message(entry.payload)),
+        )
+
+    def _ledger_mark(self) -> tuple[int, int, int]:
+        """Changes whenever an entry is added or leaves, or the window moves."""
+        return (self._next_seq, len(self.history), self._window_start_seq)
+
+    def apply_checkpoint(self, note: str | MessagePayload, plan: CheckpointPlan) -> None:
+        """Start the window at ``plan`` with ``note`` before it, replacing any earlier note.
+
+        The note is a system message in the ``note`` band: it sums up everything
+        before the window, so what the cut leaves out is not lost.
+        """
+        payload = note if isinstance(note, MessagePayload) else MessagePayload(
+            role="system", content=str(note), band="note"
+        )
+        if payload.model.band != "note":
+            raise ValueError("A checkpoint note is a message in the 'note' band")
+        if plan.made_at != self._ledger_mark():
+            raise StaleCheckpoint("The history changed since this checkpoint was planned")
+        payload.finish()
+        self._note = HistoryEntry(
+            payload=payload,
+            raw_token_count=payload_token_count(payload, self.tokenizer_model),
+            timestamp=float(payload.model.timestamp),
+            entry_id=new_entry_id(),
+            turn=self._turn,
+        )
+        # Every turn already in the ledger is earlier than the one about to start.
+        self._set_window_start(plan.start_seq, current_turn=self._turn + 1)
+        self.param.trigger("history")
+
+    def _set_window_start(self, seq: int, *, current_turn: Optional[int] = None) -> None:
+        """Move the window's first entry: the one moment earlier turns may change.
+
+        Window-lifetime messages of earlier turns leave, and each earlier entry
+        still in the window is fixed as the model will see it until the next
+        move: its projection tier, without reasoning, images and documents as
+        their text lines.
+        """
+        current = self._turn if current_turn is None else current_turn
+        moved = seq != self._window_start_seq
+        self._window_start_seq = seq
+        if not moved:
+            return
+        # A reply from before the move measured the old window; it no longer anchors.
+        self._anchor_floor_seq = self._next_seq
+        leaving = [
+            entry for entry in self.history
+            if entry.turn < current and _lives_for_window(entry.payload)
+        ]
+        if leaving:
+            ids = {id(entry) for entry in leaving}
+            self.history = deque(entry for entry in self.history if id(entry) not in ids)
+            self.history_token_count = sum(entry.raw_token_count for entry in self.history)
+            if self._history_store is not None and not self._managed_by_flow:
+                self._pending_delete_ids.extend(entry.entry_id for entry in leaving)
+        self._freeze_views(current)
+
+    def _freeze_views(self, current_turn: int) -> None:
+        intervals = self._effective_tier_intervals()
+        distance = 0
+        for entry in reversed(self.history):
+            if entry.seq < self._window_start_seq:
+                break
+            if entry.turn >= current_turn:
+                distance += entry.raw_token_count
+                continue
+            interval = resolve_tier_interval(distance, intervals)
+            context = ProjectionContext(
+                tier_start=interval.start,
+                tier_end=interval.end,
+                token_distance_from_newest=distance,
+                entry_index=0,
+                tokenizer_model=self.tokenizer_model,
+            )
+            view = project_payload(entry.payload, interval, context)
+            if isinstance(view, MessagePayload) and view.model.reasoning:
+                view = view.without_reasoning()
+            if isinstance(view, MessagePayload) and has_media(view.model.parts):
+                # Images and documents stay until a move, then their text lines stand in.
+                view = view.with_parts(None)
+            if view is entry.payload:
+                entry.view, entry.view_tokens = None, 0
+            else:
+                entry.view = view
+                entry.view_tokens = payload_token_count(view, self.tokenizer_model)
+            distance += entry.raw_token_count
 
     def tighten_window(self, fraction: float = 0.5) -> bool:
         """Advance the window start to roughly ``fraction`` of its current turns, opening on a user message.
@@ -646,31 +867,29 @@ class HistoryHandlerModel(Model):
         new_start_seq = window[user_indices[target_turn_idx]].seq
         if new_start_seq <= self._window_start_seq:
             return False
-        self._window_start_seq = new_start_seq
+        self._set_window_start(new_start_seq)
         return True
 
     def drop_trailing_turn_notices(self) -> None:
         """Remove trailing turn-lifetime notices before re-emitting a retried round-0 notice."""
         removed = False
-        while self.history and _lives_for_turn(self.history[-1].payload):
+        while self.history and _lives_for_window(self.history[-1].payload):
             popped = self.history.pop()
             self.history_token_count = max(0, self.history_token_count - popped.raw_token_count)
             removed = True
         if removed:
             self.param.trigger("history")
 
-    def _turn_view(self, entry: HistoryEntry, projected: Any) -> Any:
-        """Earlier turns are shown without their reasoning: it lives for its turn."""
-        if (
-            entry.turn < self._turn
-            and isinstance(projected, MessagePayload)
-            and projected.model.reasoning
-        ):
-            return projected.without_reasoning()
-        return projected
-
     def get_context_payloads(self) -> List[Any]:
-        return [self._turn_view(entry, projected) for entry, projected in self._select_context_entries()]
+        window = [projected for _, projected in self._select_context_entries()]
+        if self._note is not None and self.trim_to_fraction is not None:
+            return [self._note.payload, *window]
+        return window
+
+    @property
+    def note(self) -> Optional[MessagePayload]:
+        """The checkpoint note shown before the window, if one was written."""
+        return self._note.payload if self._note is not None else None
 
     def _collect_summary_candidates(self) -> tuple[List[Any], List[str]]:
         if not self.history or self.summary_token_threshold <= 0:
@@ -687,7 +906,7 @@ class HistoryHandlerModel(Model):
         candidates: List[Any] = []
         candidate_entry_ids: List[str] = []
         for entry, distance in zip(entries_chronological, distances):
-            if _lives_for_turn(entry.payload):
+            if _lives_for_window(entry.payload):
                 continue
             if distance >= self.summary_token_threshold and not entry.summarized:
                 candidates.append(entry.payload)
@@ -760,5 +979,5 @@ def _is_user_message(payload: Any) -> bool:
     return isinstance(payload, MessagePayload) and payload.model.role == "user"
 
 
-def _lives_for_turn(payload: Any) -> bool:
-    return isinstance(payload, MessagePayload) and payload.model.lifetime == "turn"
+def _lives_for_window(payload: Any) -> bool:
+    return isinstance(payload, MessagePayload) and payload.model.lifetime == "window"

@@ -4,7 +4,12 @@ from typing import Any
 import param
 from pyllments.common.local_env import load_local_env
 
-from pyllments.elements.llm_chat.http_chat_model import HttpChatModel, _UNSET, wrap_json
+from pyllments.elements.llm_chat.http_chat_model import (
+    HttpChatModel,
+    _UNSET,
+    provider_error,
+    wrap_json,
+)
 from pyllments.payloads.message import MessagePayload
 from pyllments.payloads.message.openai_responses import (
     to_responses_input,
@@ -57,7 +62,7 @@ def _output_text(item: dict[str, Any]) -> str:
 def _completion(response: dict[str, Any], *, item: str = "") -> dict[str, Any]:
     """A non-streamed Responses result in the chat-completions shape MessageModel reads."""
     if response.get("status") == "failed":
-        raise ValueError(f"OpenAI response failed: {response.get('error')}")
+        raise provider_error("OpenAI response failed", {"error": response.get("error")})
     output = response.get("output") or []
     tool_calls = [
         {
@@ -115,9 +120,9 @@ class _StreamDecoder:
             self.response = event.get("response") or {}
         elif kind == "response.failed":
             error = (event.get("response") or {}).get("error")
-            raise ValueError(f"OpenAI response failed: {error}")
+            raise provider_error("OpenAI response failed mid-stream", {"error": error}, phase="stream")
         elif kind == "error":
-            raise ValueError(f"OpenAI stream error: {event.get('error') or event.get('message')}")
+            raise provider_error("OpenAI request failed mid-stream", event, phase="stream")
         return None
 
     def closing_chunk(self) -> dict[str, Any]:

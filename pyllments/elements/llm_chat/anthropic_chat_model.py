@@ -7,7 +7,13 @@ import param
 from pyllments.common.local_env import load_local_env
 from loguru import logger
 
-from pyllments.elements.llm_chat.http_chat_model import HttpChatModel, _UNSET, wrap_json
+from pyllments.elements.llm_chat.http_chat_model import (
+    HttpChatModel,
+    ProviderError,
+    _UNSET,
+    provider_error,
+    wrap_json,
+)
 from pyllments.payloads.message import MessagePayload
 from pyllments.payloads.message.anthropic_messages import (
     to_anthropic_messages,
@@ -115,9 +121,13 @@ def _reasoning(content: list[dict[str, Any]]) -> dict[str, Any] | None:
     return None
 
 
-def _refusal_error(stop_details: Any) -> ValueError:
+def _refusal_error(stop_details: Any) -> ProviderError:
     category = stop_details.get("category") if isinstance(stop_details, dict) else None
-    return ValueError(f"Anthropic declined the request (refusal, category {category})")
+    return ProviderError(
+        f"Anthropic declined the request (refusal, category {category})",
+        kind="refused",
+        body=stop_details,
+    )
 
 
 def _report_transformations(transformations: list[dict[str, Any]]) -> None:
@@ -256,7 +266,7 @@ class _StreamDecoder:
             self.stop_details = delta.get("stop_details") or self.stop_details
             self.usage.update({k: v for k, v in (event.get("usage") or {}).items() if v is not None})
         elif kind == "error":
-            raise ValueError(f"Anthropic stream error: {event.get('error')}")
+            raise provider_error("Anthropic request failed mid-stream", event, phase="stream")
         return None
 
     def closing_chunk(self) -> dict[str, Any]:
@@ -333,8 +343,9 @@ class AnthropicChatModel(HttpChatModel):
         objects=["auto", "off"],
         default="auto",
         doc=(
-            "'auto': Anthropic's automatic caching plus a fixed breakpoint after the "
-            "leading system messages. 'off': no cache markers."
+            "'auto': Anthropic's automatic caching plus a breakpoint at the end of each "
+            "rarely-changing band of the leading system messages (static, frozen, note; "
+            "the end of them all when none is tagged). 'off': no cache markers."
         ),
     )
     cache_ttl = param.Selector(objects=["5m", "1h"], default="5m", doc="How long a cache entry lives")
@@ -361,23 +372,21 @@ class AnthropicChatModel(HttpChatModel):
         return f"{self.base_url.rstrip('/')}/v1/messages", headers
 
     def _request(self, messages: list[MessagePayload], stream: bool) -> tuple[str, dict[str, str], dict[str, Any]]:
-        system, wire_messages = to_anthropic_messages(messages)
+        cache_control = None
+        if self.cache == "auto":
+            cache_control = {"type": "ephemeral"}
+            if self.cache_ttl == "1h":
+                cache_control["ttl"] = "1h"
+        # Breakpoints at the ends of the rarely-changing bands: a later band changing
+        # (a checkpoint's new note) still reads everything before it from the cache.
+        system, wire_messages = to_anthropic_messages(messages, cache_control=cache_control)
         body: dict[str, Any] = {
             "model": self.model_name,
             "max_tokens": self.max_tokens,
             "messages": wire_messages,
             "stream": stream,
         }
-        cache_control = None
-        if self.cache == "auto":
-            cache_control = {"type": "ephemeral"}
-            if self.cache_ttl == "1h":
-                cache_control["ttl"] = "1h"
         if system:
-            if cache_control:
-                # A fixed read point after the system prompt: still a hit when the
-                # history window has been trimmed.
-                system[-1]["cache_control"] = dict(cache_control)
             body["system"] = system
         if self.tools:
             body["tools"] = to_anthropic_tools(self.tools)

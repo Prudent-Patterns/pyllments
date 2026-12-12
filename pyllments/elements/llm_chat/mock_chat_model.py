@@ -5,6 +5,7 @@ from typing import Any
 import param
 
 from pyllments.base.model_base import Model
+from pyllments.elements.llm_chat.http_chat_model import ProviderError
 from pyllments.payloads.message import MessagePayload
 from pyllments.payloads.message.chat_completions import to_chat_completions
 from pyllments.payloads.message.usage import Usage, normalize_usage
@@ -33,8 +34,10 @@ class MockChatModel(Model):
         doc=(
             "Replies to play in order, one per request. Each is a str, or a dict "
             "``{'content': str, 'tool_calls': [{'name', 'arguments', 'id'?}]}`` "
-            "with ``arguments`` as a dict, or ``{'error': str}`` for a request that "
-            "fails at the provider. Past the end, the echo reply plays."
+            "with ``arguments`` as a dict, or ``{'error': str, 'kind'?: str, 'after'?: str}`` "
+            "for a request that fails at the provider with a ProviderError of that kind "
+            "(default 'server'): before any output, or after the words in ``after``. "
+            "Past the end, the echo reply plays."
         ),
     )
     requests = param.List(
@@ -44,6 +47,10 @@ class MockChatModel(Model):
     request_args = param.List(
         default=[],
         doc="The ``model_args`` in force for every request so far, oldest first.",
+    )
+    request_payloads = param.List(
+        default=[],
+        doc="The payloads of every request so far, as sent, oldest first.",
     )
 
     def __init__(self, **params):
@@ -151,25 +158,35 @@ class MockChatModel(Model):
             choices=[SimpleNamespace(delta=SimpleNamespace(content=None, tool_calls=[delta]))]
         )
 
-    def _next_failure(self) -> str | None:
+    def _next_failure(self) -> dict | None:
         step = self.script[self._script_position] if self.script and self._script_position < len(self.script) else None
         if isinstance(step, dict) and "error" in step:
             self._script_position += 1
-            return str(step["error"])
+            return step
         return None
 
     def generate_response(self, messages: list[MessagePayload]) -> MessagePayload:
         self.requests = [*self.requests, to_chat_completions(messages)]
         self.request_args = [*self.request_args, dict(self.model_args or {})]
+        self.request_payloads = [*self.request_payloads, list(messages)]
         failure = self._next_failure()
         if failure is not None:
-            # The provider failed: an atomic reply raises when awaited, a stream raises on its first chunk.
+            # The provider failed: an atomic reply raises when awaited; a stream
+            # raises on its first chunk, or after the words in ``after`` (mid-stream).
+            after = str(failure.get("after") or "")
+            error = ProviderError(
+                str(failure["error"]),
+                kind=str(failure.get("kind") or "server"),
+                phase="stream" if after else "request",
+            )
+
             async def _fail():
-                raise RuntimeError(failure)
+                raise error
 
             async def _failing_stream():
-                raise RuntimeError(failure)
-                yield  # noqa: unreachable - makes this an async generator
+                for chunk in self._text_chunks(after):
+                    yield chunk
+                raise error
 
             if self.output_mode == "atomic":
                 return MessagePayload(role="assistant", message_coroutine=_fail(), mode="atomic")

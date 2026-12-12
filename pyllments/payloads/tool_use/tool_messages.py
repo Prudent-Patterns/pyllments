@@ -22,10 +22,12 @@ def tool_result_text(record: dict[str, Any]) -> str:
         )
     if status == "failed":
         error = record.get("error") or {}
-        text = f"Error: {error.get('message') or 'tool failed'}"
+        lines = [f"Error: {error.get('message') or 'tool failed'}"]
+        if error.get("fix"):
+            lines.append(f"To fix: {error['fix']}")
         if error.get("retryable"):
-            text += " (retryable)"
-        return text
+            lines.append("The same call may work if made again.")
+        return "\n".join(lines)
     if status == "denied":
         reason = (record.get("permission") or {}).get("reason")
         return f"Denied: {reason}" if reason else "Denied"

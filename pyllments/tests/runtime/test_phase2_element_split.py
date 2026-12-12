@@ -186,9 +186,11 @@ async def test_g6_g10_parallel_tools_step_limit_forces_last_round_without_mutati
 
     assert outcome.status == "done"
     assert ran == ["one", "two"]
-    # Next request was forced tool-free without mutating gateway.model.max_tool_rounds.
+    # The next reply was told to answer without tools, without mutating
+    # gateway.model.max_tool_rounds or the request's settings.
     assert llm.model.request_args[0].get("tool_choice") is None
-    assert llm.model.request_args[1].get("tool_choice") == "none"
+    assert llm.model.request_args[1].get("tool_choice") is None
+    assert "answer the person in words now" in llm.model.requests[1][-1]["content"]
     assert gateway.model.max_tool_rounds == 6
     # The third call carried the step limit text.
     second_req = llm.model.requests[1]
@@ -346,7 +348,7 @@ async def test_tool_allowances_claim_release_and_billing_rollup():
 @pytest.mark.parametrize("reverse_connections", [False, True])
 @pytest.mark.asyncio
 async def test_g5_request_options_independent_of_port_connection_order(reverse_connections):
-    """tool_choice='none' works identically in forward and reversed port wiring order (G5)."""
+    """The round's notice is the request's last message in either port wiring order (G5)."""
 
     def lookup(name: str) -> str:
         return f"{name}: ok"
@@ -360,19 +362,22 @@ async def test_g5_request_options_independent_of_port_connection_order(reverse_c
         tools=[lookup],
         reverse_connections=reverse_connections,
     )
+    tools_off = "answer the person in words now"
 
     out1 = await asyncio.wait_for(
         flow.start("Check a", shape=RunShape(tool_rounds=1)).done(), timeout=3
     )
     assert out1.status == "done"
-    assert [args.get("tool_choice") for args in llm.model.request_args[:2]] == [None, "none"]
+    assert tools_off not in llm.model.requests[0][-1]["content"]
+    assert tools_off in llm.model.requests[1][-1]["content"]
 
-    # Run 2 with tool_rounds=0 must immediately pass tool_choice='none' on round 0.
+    # Run 2 with tool_rounds=0: its first request already says tools are off.
     out2 = await asyncio.wait_for(
         flow.start("No tools", shape=RunShape(tool_rounds=0)).done(), timeout=3
     )
     assert out2.status == "done"
-    assert llm.model.request_args[2].get("tool_choice") == "none"
+    assert tools_off in llm.model.requests[2][-1]["content"]
+    assert [args.get("tool_choice") for args in llm.model.request_args] == [None, None, None]
 
 
 def test_g7_history_window_cut_uses_anchored_provider_usage():
@@ -415,7 +420,7 @@ async def test_2i_round0_context_too_long_tightens_window_and_retries_once():
     for i in range(3):
         out = await asyncio.wait_for(flow.start(f"Turn {i} prompt").done(), timeout=3)
         assert out.status == "done"
-    assert len(flow.records()) == 6
+    assert len(flow.records()) == 9  # user, notice, reply per turn
 
     orig_gen = llm.model.generate_response
     seen_prompt_lengths: list[int] = []

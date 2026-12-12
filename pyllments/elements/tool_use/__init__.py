@@ -1,6 +1,6 @@
 from .tool_use_element import ToolUseElement
 from .tool_use_model import ToolUseModel, build_adapters
-from .tool_adapter import Bills, ToolAdapter, ToolSpec, ToolResult, ToolError
+from .tool_adapter import Bills, ToolAdapter, ToolCallError, ToolSpec, ToolResult, ToolError
 from .function_tool_adapter import FunctionToolAdapter, tool_spec
 from .tool_guards import STEP_LIMIT_TEXT, allowance_limit_text, fit_result_value
 from .tool_invocation_context import (
@@ -17,6 +17,7 @@ __all__ = [
     "ToolSpec",
     "ToolResult",
     "ToolError",
+    "ToolCallError",
     "MCPToolAdapter",
     "FunctionToolAdapter",
     "tool_spec",
