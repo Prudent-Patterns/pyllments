@@ -233,6 +233,7 @@ class ToolUseElement(Element):
                     {
                         "type": "UnknownTool",
                         "message": f"Unknown tool: {name}",
+                        "fix": "Call one of: " + ", ".join(sorted(self.model.tool_specs)),
                         "retryable": False,
                         "details": {},
                     },

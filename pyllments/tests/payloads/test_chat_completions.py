@@ -91,7 +91,7 @@ def test_failed_and_denied_records_tell_the_model_why():
     payload.model.attach_error(failed, {"type": "ToolExecutionError", "message": "boom", "retryable": True, "details": {}})
     payload.model.deny([denied], reason="not now")
     texts = [m["content"] for m in to_chat_completions([payload])]
-    assert texts == ["Error: boom (retryable)", "Denied: not now"]
+    assert texts == ["Error: boom\nThe same call may work if made again.", "Denied: not now"]
 
 
 def test_unfinished_records_produce_no_messages():

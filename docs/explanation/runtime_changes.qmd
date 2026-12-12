@@ -92,3 +92,21 @@ reason (then fails the turn, as before).
 turns every request starts with the previous one; constants tagged `static`
 and `frozen` each get a breakpoint; a flow rebuilt from records sends the same
 request as one that never stopped.
+
+## 4. Tool errors the model can fix
+
+**What a failed call tells the model.** The tool message for a failed record
+reads, line by line: `Error: <why>`, then `To fix: <what to do instead>` when
+the tool said, then `The same call may work if made again.` when it may.
+
+**`ToolCallError`** (`elements/tool_use`) is what a tool raises for a failure
+the model can correct: `ToolCallError(why, fix=..., retryable=..., code=...)`.
+Any other exception still fails the call with its message. Arguments that do
+not fit a function's parameters fail as `InvalidArguments` with a fix; an
+unknown tool name fails with the list of tools to call instead.
+`ToolError.fix` carries the fix on the record.
+
+**Repeats.** The gateway counts each `(tool, error message)` failure in a
+turn. The notice variable `repeated` names the tools that failed the same way
+twice, and the default notice tells the model not to make that call again.
+`max_tool_failures` still turns tools off after that many failures.

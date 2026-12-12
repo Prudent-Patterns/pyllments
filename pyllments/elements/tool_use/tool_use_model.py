@@ -8,7 +8,7 @@ from pyllments.base.model_base import Model
 from pyllments.runtime.scheduler import resolve_loop, schedule_task
 
 from .function_tool_adapter import FunctionToolAdapter
-from .tool_adapter import ToolAdapter, ToolSpec
+from .tool_adapter import ToolAdapter, ToolCallError, ToolSpec
 from .tool_invocation_context import ToolCancelled, ToolInvocationContext
 
 
@@ -72,6 +72,8 @@ class ToolUseModel(Model):
             return {"result": result.to_dict()}
         except ToolCancelled as exc:
             return {"cancelled": True, "reason": str(exc)}
+        except ToolCallError as exc:
+            return {"error": exc.to_error().to_dict()}
         except Exception as exc:
             return {
                 "error": {

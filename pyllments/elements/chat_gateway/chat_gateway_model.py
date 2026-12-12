@@ -17,6 +17,8 @@ if TYPE_CHECKING:
 DEFAULT_TURN_NOTICE = (
     "Tool round {{ round }} of {{ max_rounds }}; failed calls {{ failures }} of "
     "{{ max_failures }}.\n"
+    "{% if repeated %}{{ repeated | join(', ') }} failed the same way twice: do not "
+    "make that call again.\n{% endif %}"
     "{% if tools_allowed %}After the last round, answer the person in words with what "
     "you have.{% else %}Tools are off for this reply: answer the person in words now."
     "{% endif %}"
@@ -41,6 +43,8 @@ class TurnState:
     tool_results: list = field(default_factory=list)
     replies_emitted: set = field(default_factory=set)
     failed_calls: int = 0
+    # How often each (tool, error message) failure happened this turn.
+    failure_counts: dict = field(default_factory=dict)
     force_last_round: bool = False
     forced_at_round: int | None = None
     facts: dict = field(default_factory=dict)
@@ -117,7 +121,8 @@ class ChatGatewayModel(Model):
         doc=(
             "Jinja2 for the system message emitted on ``turn_notice_output`` as the "
             "last arrival of every round. Variables: ``round`` (the reply about to be made, 1-based), "
-            "``max_rounds``, ``failures``, ``max_failures``, ``tools_allowed`` "
+            "``max_rounds``, ``failures``, ``max_failures``, ``repeated`` (tools that "
+            "failed the same way twice this turn), ``tools_allowed`` "
             "(False when this reply is made without tools), plus the ``facts`` "
             "given at submit time, such as today's date."
         ),
@@ -328,9 +333,15 @@ class ChatGatewayModel(Model):
         if state is None:
             return
         state.tool_results.append(payload)
-        state.failed_calls += sum(
-            1 for record in payload.model.tool_calls if record.get("status") == "failed"
-        )
+        for record in payload.model.tool_calls:
+            if record.get("status") != "failed":
+                continue
+            state.failed_calls += 1
+            key = (
+                str(record.get("model_tool_name") or record.get("tool_name") or ""),
+                str((record.get("error") or {}).get("message") or ""),
+            )
+            state.failure_counts[key] = state.failure_counts.get(key, 0) + 1
         if payload.model.metadata.get("step_limit_reached"):
             state.force_last_round = True
             if state.forced_at_round is None:
@@ -371,6 +382,7 @@ class ChatGatewayModel(Model):
             "max_rounds": max_rounds,
             "failures": state.failed_calls,
             "max_failures": self.max_tool_failures,
+            "repeated": sorted({tool for (tool, _), count in state.failure_counts.items() if count >= 2}),
             "tools_allowed": not self.next_round_is_last(turn_id),
         }
 
