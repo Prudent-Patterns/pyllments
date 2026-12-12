@@ -16,12 +16,40 @@ from typing import Any, Iterable
 from pyllments.payloads.message.chat_completions import message_entries
 
 
+def _input_content(content: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A chat-completions content list as Responses input parts."""
+    converted: list[dict[str, Any]] = []
+    for part in content:
+        kind = part.get("type")
+        if kind == "text":
+            converted.append({"type": "input_text", "text": part.get("text", "")})
+        elif kind == "image_url":
+            converted.append({"type": "input_image", "image_url": part["image_url"]["url"]})
+        elif kind == "file":
+            file = part.get("file") or {}
+            item: dict[str, Any] = {"type": "input_file", "filename": file.get("filename") or "document"}
+            if file.get("file_url"):
+                item["file_url"] = file["file_url"]
+            else:
+                item["file_data"] = file.get("file_data")
+            converted.append(item)
+        else:
+            raise ValueError(f"OpenAI Responses has no content part {kind!r}")
+    return converted
+
+
 def to_responses_input(payloads: Iterable[Any]) -> list[dict[str, Any]]:
     """The ``input`` items of a Responses request."""
     items: list[dict[str, Any]] = []
     for entry, reasoning in message_entries(payloads):
         role = entry["role"]
-        text = entry.get("content") or ""
+        content = entry.get("content")
+        if isinstance(content, list):
+            if role in ("tool", "assistant"):
+                raise ValueError(f"A {role} message to OpenAI carries text only")
+            items.append({"role": role, "content": _input_content(content)})
+            continue
+        text = content or ""
         if role == "tool":
             items.append({
                 "type": "function_call_output",

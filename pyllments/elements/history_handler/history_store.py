@@ -71,6 +71,8 @@ def _serialize_message(payload: MessagePayload) -> dict:
         data["lifetime"] = model.lifetime
     if model.band != "history":
         data["band"] = model.band
+    if model.parts:
+        data["parts"] = [dict(part) for part in model.parts]
     return data
 
 
@@ -97,7 +99,7 @@ def _deserialize_message(data: dict) -> MessagePayload:
         kwargs["usage"] = data["usage"]
     if data.get("model_name") is not None:
         kwargs["model_name"] = data["model_name"]
-    for key in ("reasoning", "lifetime", "band"):
+    for key in ("reasoning", "lifetime", "band", "parts"):
         if data.get(key) is not None:
             kwargs[key] = data[key]
     return MessagePayload(**kwargs)

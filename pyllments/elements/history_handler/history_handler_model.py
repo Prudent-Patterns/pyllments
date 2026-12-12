@@ -8,6 +8,7 @@ import param
 
 from pyllments.base.model_base import Model
 from pyllments.payloads import MessagePayload, StructuredPayload, ToolUsePayload
+from pyllments.payloads.message.parts import has_media
 from pyllments.payloads.structured.summary_contract import (
     build_summary_request,
     is_summary_artifact,
@@ -671,7 +672,8 @@ class HistoryHandlerModel(Model):
 
         Window-lifetime messages of earlier turns leave, and each earlier entry
         still in the window is fixed as the model will see it until the next
-        move: its projection tier, without reasoning.
+        move: its projection tier, without reasoning, images and documents as
+        their text lines.
         """
         moved = seq != self._window_start_seq
         self._window_start_seq = seq
@@ -709,6 +711,9 @@ class HistoryHandlerModel(Model):
             view = project_payload(entry.payload, interval, context)
             if isinstance(view, MessagePayload) and view.model.reasoning:
                 view = view.without_reasoning()
+            if isinstance(view, MessagePayload) and has_media(view.model.parts):
+                # Images and documents stay until a move, then their text lines stand in.
+                view = view.with_parts(None)
             if view is entry.payload:
                 entry.view, entry.view_tokens = None, 0
             else:

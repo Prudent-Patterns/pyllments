@@ -11,6 +11,7 @@ from pyllments.elements.llm_chat.mock_chat_model import MockChatModel
 from pyllments.elements.llm_chat.model_routing import route_model
 from pyllments.elements.llm_chat.proposed_tool_use import proposed_tool_use_from_message
 from pyllments.elements.llm_chat.request_check import RequestTracker
+from pyllments.payloads.message.parts import resolve_parts
 from pyllments.runtime.scheduler import schedule_task
 
 if TYPE_CHECKING:
@@ -52,6 +53,15 @@ class LLMChatElement(Element):
             "built, e.g. {'anthropic': {'api_key': ...}, 'cloudflare': {'ai_binding': ...}}."
         ))
     generate_content_on_emit = param.Boolean(default=False, doc="Whether to generate and populate the full message content before emitting it")
+    media_resolver = param.Callable(
+        default=None,
+        doc=(
+            "``async (part) -> source`` for an image or document part whose source is a "
+            "``ref``: returns ``{'data': base64}`` or ``{'url': ...}``. Called for each "
+            "request, so the ledger keeps refs and the bytes are fetched only to send; "
+            "the same ref must give the same bytes or the prompt cache misses."
+        ),
+    )
 
     def __init__(self, **params):
         super().__init__(**params)
@@ -235,7 +245,7 @@ class LLMChatElement(Element):
                 # It's already a list
                 payloads = payload
 
-            # Directly generate and emit response from all incoming payloads
+            payloads = await self._resolve_media(payloads)
             response = self._generate_with_options(payloads)
             if self.generate_content_on_emit:
                 # Populate the message content before emitting
@@ -250,6 +260,19 @@ class LLMChatElement(Element):
             unpack_payload_callback=unpack,
             payload_type=Union[MessagePayload, List[Union[MessagePayload, ToolUsePayload]]]
         )
+
+    async def _resolve_media(self, payloads: list) -> list:
+        """Copies of the messages whose parts name stored files, with those files resolved."""
+        resolved = []
+        for payload in payloads:
+            model = getattr(payload, 'model', None)
+            parts = getattr(model, 'parts', None)
+            if isinstance(payload, MessagePayload) and parts and any(
+                'ref' in (part.get('source') or {}) for part in parts
+            ):
+                payload = payload.with_parts(await resolve_parts(parts, self.media_resolver))
+            resolved.append(payload)
+        return resolved
 
     def _generate_with_options(self, payloads, *, request_options: dict | None = None):
         """Call the backend, merging run shape + per-request options for this call only.

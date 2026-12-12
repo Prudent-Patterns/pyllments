@@ -40,6 +40,7 @@ def message2message(payload, role=None):
         # Create a copy with the new role to avoid mutating the original
         return MessagePayload(
             content=payload.model.content,
+            parts=payload.model.parts,
             role=role,
             mode=payload.model.mode,
             timestamp=payload.model.timestamp,
@@ -61,6 +62,7 @@ def message_list2message(payload, role=None):
         return [
             MessagePayload(
                 content=msg.model.content,
+                parts=msg.model.parts,
                 role=role,
                 mode=msg.model.mode,
                 timestamp=msg.model.timestamp,

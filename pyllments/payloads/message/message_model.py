@@ -10,6 +10,7 @@ import param
 from pyllments.base.model_base import Model
 from pyllments.common.token_estimate import estimate_tokens
 from pyllments.runtime.loop_registry import LoopRegistry
+from pyllments.payloads.message.parts import check_parts, media_tokens, parts_text
 from pyllments.payloads.message.stream_events import MessageStreamEvent
 from pyllments.payloads.message.usage import Usage, UsageLine, normalize_usage, usage_from_counts
 
@@ -27,7 +28,24 @@ class MessageModel(Model):
         doc="Message role - matches OpenAI/LiteLLM format"
     )
 
-    content = param.String(default='', doc="Message content")
+    content = param.String(
+        default='',
+        doc=(
+            "Message content as text. A message with ``parts`` has their text view here: "
+            "its text parts and a bracketed line for each image or document."
+        ),
+    )
+
+    parts = param.List(
+        default=None,
+        allow_None=True,
+        item_type=dict,
+        doc=(
+            "The message as parts when it is more than text: text, image and document "
+            "dicts (``payloads.message.parts``). Backends send the parts; everything "
+            "else reads ``content``. None for a text-only message."
+        ),
+    )
 
     mode = param.Selector(
         objects=['atomic', 'stream'],
@@ -171,6 +189,10 @@ class MessageModel(Model):
         raw_usage = params.get("usage")
         if raw_usage is not None and not isinstance(raw_usage, Usage):
             params["usage"] = normalize_usage(raw_usage, item=params.get("model_name") or "")
+        if params.get("parts"):
+            params["parts"] = check_parts(params["parts"])
+            if not params.get("content"):
+                params["content"] = parts_text(params["parts"])
         super().__init__(**params)
         if params.get('loop', None) is None:
             params['loop'] = LoopRegistry.get_loop()
@@ -269,8 +291,14 @@ class MessageModel(Model):
         return usage.cached_input_tokens / usage.input_tokens
 
     def _estimate_own_tokens(self) -> int:
+        media = sum(media_tokens(part) for part in self.parts or () if part.get("type") != "text")
+        return media + self._estimate_text_tokens()
+
+    def _estimate_text_tokens(self) -> int:
         parts: list[str] = []
-        if self.content:
+        if self.parts:
+            parts.extend(part["text"] for part in self.parts if part.get("type") == "text")
+        elif self.content:
             parts.append(self.content)
         if self.tool_calls:
             parts.append(json.dumps(self.tool_calls))

@@ -110,3 +110,31 @@ unknown tool name fails with the list of tools to call instead.
 turn. The notice variable `repeated` names the tools that failed the same way
 twice, and the default notice tells the model not to make that call again.
 `max_tool_failures` still turns tools off after that many failures.
+
+## 5. Messages with images and documents
+
+**`MessageModel.parts`** holds a message that is more than text: a list of
+text, image and document dicts built with `payloads.message.parts`
+(`text_part`, `image_part`, `document_part`). Each image or document has one
+source: `data` (base64), `url`, or `ref` (the host's name for a stored file).
+`content` stays the text view: the text parts and a bracketed line per image
+or document (`[Image: rash]`, `[Document: labs.pdf, 3 pages]`), which is what
+summaries, search, logs and token counts of text read.
+
+**Sending.** `message_to_chat_completion` turns parts into a chat-completions
+content list; the Anthropic backend reshapes it to `image` and `document`
+blocks (base64 or URL sources, in user turns and tool results), the OpenAI
+Responses backend to `input_image` and `input_file`. A system message carries
+text only. A `ref` is never sent: `LLMChatElement.media_resolver`
+(`async (part) -> {"data"} | {"url"}`) resolves refs on copies for each
+request, so the ledger and its records keep refs, not bytes. The same ref must
+give the same bytes, or the prompt cache misses from that message on.
+
+**Estimates.** An image counts as Anthropic's 28-pixel patches when its width
+and height are given (1,600 at most, and 1,600 when not given); a document
+3,000 per page (ten pages when not given). High on purpose: the budget holds
+before the turn.
+
+**In history.** Images and documents stay in place until the window moves;
+from then on an earlier turn shows their text lines (the move is when earlier
+turns may change). Parts are stored in records.
