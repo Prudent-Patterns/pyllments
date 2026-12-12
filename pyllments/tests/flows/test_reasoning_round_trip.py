@@ -194,12 +194,19 @@ async def test_through_the_gateway_each_request_only_appends(monkeypatch):
 
     assert events[-1].type == "done"
     first, second = bodies
+    # The notice is tagged text in the user turn, so the turn's bytes never depend
+    # on what follows it.
     assert first["messages"] == [
-        {"role": "user", "content": [{"type": "text", "text": "Is prednisone on my list?"}]},
-        {"role": "system", "content": "Round 1."},
+        {"role": "user", "content": [
+            {"type": "text", "text": "Is prednisone on my list?"},
+            {"type": "text", "text": "<system-note>\nRound 1.\n</system-note>"},
+        ]},
     ]
     assert second["messages"][: len(first["messages"])] == first["messages"]
-    assert second["messages"][2]["content"][0] == {"type": "thinking", "thinking": "", "signature": "sig-r1"}
-    assert second["messages"][3]["content"][0]["type"] == "tool_result"
-    assert second["messages"][4] == {"role": "system", "content": "Round 2."}
+    assert second["messages"][1]["content"][0] == {"type": "thinking", "thinking": "", "signature": "sig-r1"}
+    assert second["messages"][2]["content"] == [
+        second["messages"][2]["content"][0],
+        {"type": "text", "text": "<system-note>\nRound 2.\n</system-note>"},
+    ]
+    assert second["messages"][2]["content"][0]["type"] == "tool_result"
     assert second["system"][-1]["cache_control"] == {"type": "ephemeral"}

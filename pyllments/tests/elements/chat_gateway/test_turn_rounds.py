@@ -14,6 +14,8 @@ import json
 
 import pytest
 
+from pyllments.payloads.message.chat_completions import system_note
+
 from pyllments.elements import (
     ChatGatewayElement,
     ContextBuilderElement,
@@ -95,10 +97,12 @@ async def test_one_stream_carries_both_rounds(output_mode):
     state = gateway.model.get_turn_state(turn.turn_id)
     assert state.done and state.rounds == 2
 
-    # Every request ends with the turn notice; round 1's notice stays where the model saw it.
+    # Every request ends with the turn notice, sent as tagged user text; round 1's
+    # notice stays where the model saw it.
     first, second = llm.model.requests
-    assert [m["role"] for m in first] == ["system", "user", "system"]
-    assert [m["role"] for m in second] == ["system", "user", "system", "assistant", "tool", "system"]
+    assert [m["role"] for m in first] == ["system", "user", "user"]
+    assert first[-1]["content"].startswith("<system-note>")
+    assert [m["role"] for m in second] == ["system", "user", "user", "assistant", "tool", "user"]
     assert second[3]["tool_calls"][0]["id"] == second[4]["tool_call_id"]
     assert json.loads(second[3]["tool_calls"][0]["function"]["arguments"]) == {"name": "prednisone"}
     assert second[4]["content"] == "prednisone: found"
@@ -177,7 +181,9 @@ async def test_three_failed_calls_end_the_tool_rounds():
     assert [r["status"] for r in results.tool_results] == ["failed"] * 3
     assert "tool_choice" not in llm.model.request_args[1]
     assert "Error: Unknown tool: nope" in llm.model.requests[1][-2]["content"]
-    assert llm.model.requests[1][-1]["content"].startswith("Tool round 2 of 6; failed calls 3 of 3.")
+    assert llm.model.requests[1][-1]["content"].startswith(
+        "<system-note>\nTool round 2 of 6; failed calls 3 of 3."
+    )
     assert events[-1].type == "done"
 
 
@@ -208,11 +214,11 @@ async def test_every_round_ends_with_a_notice_of_where_the_turn_stands():
         pass
 
     tails = [request[-1] for request in llm.model.requests]
-    assert all(tail["role"] == "system" for tail in tails)
+    assert all(tail["role"] == "user" for tail in tails)
     assert [tail["content"] for tail in tails] == [
-        "Today is 2026-10-07. Round 1/2, failed 0. More later.",
-        "Today is 2026-10-07. Round 2/2, failed 0. More later.",
-        "Today is 2026-10-07. Round 3/2, failed 0. Words now.",
+        system_note("Today is 2026-10-07. Round 1/2, failed 0. More later."),
+        system_note("Today is 2026-10-07. Round 2/2, failed 0. More later."),
+        system_note("Today is 2026-10-07. Round 3/2, failed 0. Words now."),
     ]
     # Each request is the last one plus what was appended, notices included.
     first, second, third = llm.model.requests
@@ -239,11 +245,12 @@ async def test_notices_stay_for_the_turn_and_leave_with_it():
         pass
 
     last_of_turn_one, turn_two = llm.model.requests[1], llm.model.requests[2]
-    assert [m["content"] for m in last_of_turn_one if m["role"] == "system"][1:] == ["Round 1.", "Round 2."]
+    notes = [m["content"] for m in last_of_turn_one if (m["content"] or "").startswith("<system-note>")]
+    assert notes == [system_note("Round 1."), system_note("Round 2.")]
     # The new turn repeats the last request, notices included, and only appends.
     assert turn_two[: len(last_of_turn_one)] == last_of_turn_one
     assert [m["role"] for m in turn_two] == [
-        "system", "user", "system", "assistant", "tool", "system", "assistant", "user", "system",
+        "system", "user", "user", "assistant", "tool", "user", "assistant", "user", "user",
     ]
-    assert turn_two[-1]["content"] == "Round 1."
+    assert turn_two[-1]["content"] == system_note("Round 1.")
 

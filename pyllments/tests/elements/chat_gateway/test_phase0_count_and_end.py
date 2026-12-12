@@ -270,7 +270,8 @@ async def test_turn_after_cancel_during_tool_round_has_valid_paired_history():
 
     req2 = llm.model.requests[1]
     roles = [m["role"] for m in req2]
-    assert roles == ["system", "user", "system", "assistant", "tool", "user", "system"]
+    # Notices after the first message go as tagged user text (message_entries).
+    assert roles == ["system", "user", "user", "assistant", "tool", "user", "user"]
     assert req2[3]["tool_calls"][0]["id"] == "call_cancel_1"
     assert req2[4]["tool_call_id"] == "call_cancel_1"
     assert req2[4]["content"].startswith("Cancelled:")
@@ -301,7 +302,7 @@ async def test_mid_stream_cancel_drops_partial_reply_and_next_turn_succeeds():
     assert events2[-1].type == "done"
 
     req2 = llm.model.requests[1]
-    assert [m["role"] for m in req2] == ["system", "user", "system", "user", "system"]
+    assert [m["role"] for m in req2] == ["system", "user", "user", "user", "user"]
     assert all("partial reply" not in (m.get("content") or "") for m in req2)
 
 

@@ -3,7 +3,7 @@ The Anthropic Messages wire shape of the payloads a model reads.
 
 Built on the chat-completions form so every backend reads a payload the same
 way, then reshaped: the leading system messages become ``system``, a later one
-stays where it was as a mid-conversation system message, tool calls become
+is user text in ``<system-note>`` tags (as for every provider), tool calls become
 ``tool_use`` blocks and their results ``tool_result`` blocks in one user turn.
 A reply that carries Anthropic reasoning is sent back as the blocks Anthropic
 returned, unchanged; the history decides how long a reply keeps it.
@@ -117,9 +117,7 @@ def to_anthropic_messages(
 
     Consecutive user-side entries (tool results, then any text) share one user
     turn, results first, as Anthropic requires. A system message after the
-    first conversational one stays in place when it follows a user turn and is
-    last or followed by an assistant turn; anywhere else it is sent as user
-    text, the only place Anthropic accepts it.
+    first conversational one arrives as tagged user text (``message_entries``).
     """
     payloads = list(payloads)
     entries = message_entries(payloads)
@@ -150,15 +148,7 @@ def to_anthropic_messages(
         entry, reasoning = entries[position]
         role = entry["role"]
         content = entry.get("content")
-        if role in _SYSTEM_ROLES:
-            text = _text_only(content)
-            follows_user = bool(messages) and messages[-1]["role"] == "user"
-            next_role = roles[position + 1] if position + 1 < len(roles) else None
-            if follows_user and next_role in (None, "assistant"):
-                messages.append({"role": "system", "content": text})
-            elif text:
-                add_user_blocks([{"type": "text", "text": text}])
-        elif role == "user":
+        if role == "user":
             blocks = content_blocks(content)
             if blocks:
                 add_user_blocks(blocks)

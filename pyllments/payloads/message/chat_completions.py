@@ -53,6 +53,22 @@ def message_to_chat_completion(message: MessagePayload) -> dict[str, Any]:
     return entry
 
 
+SYSTEM_NOTE_TAG = "system-note"
+_SYSTEM_ROLES = ("system", "developer")
+
+
+def system_note(text: str) -> str:
+    """A system message inside the conversation, as the user text it is sent as."""
+    return f"<{SYSTEM_NOTE_TAG}>\n{text}\n</{SYSTEM_NOTE_TAG}>"
+
+
+def _as_system_note(entry: dict[str, Any]) -> dict[str, Any]:
+    content = entry.get("content")
+    if isinstance(content, list):
+        raise ValueError("A system message carries text only, not images or documents")
+    return {"role": "user", "content": system_note(content or "")}
+
+
 def message_entries(payloads: Iterable[Any]) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
     """
     Message and tool-use payloads, in order, as ``(message, reasoning)`` pairs.
@@ -62,13 +78,25 @@ def message_entries(payloads: Iterable[Any]) -> list[tuple[dict[str, Any], dict[
     expands to one tool message per finished record, placed where the payload
     sits, which is right after the assistant message that made the calls when
     the ledger is append-only.
+
+    System messages before the first conversational one stay system messages.
+    A later one (a turn notice, "You stopped this reply") is sent as user text
+    inside ``<system-note>`` tags, for every provider: providers disagree on where
+    a system message may stand, and a form that never depends on what follows
+    it sends the same bytes however the turn ends, so the prompt cache keeps
+    matching. The system prompt should say what the tag means.
     """
     from pyllments.payloads.tool_use.tool_use_payload import ToolUsePayload
 
     entries: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
     for payload in payloads:
         if isinstance(payload, MessagePayload):
-            entries.append((message_to_chat_completion(payload), payload.model.reasoning))
+            entry = message_to_chat_completion(payload)
+            if entry["role"] in _SYSTEM_ROLES and any(
+                message["role"] not in _SYSTEM_ROLES for message, _ in entries
+            ):
+                entry = _as_system_note(entry)
+            entries.append((entry, payload.model.reasoning))
         elif isinstance(payload, ToolUsePayload):
             entries.extend((message_to_chat_completion(m), None) for m in payload.to_messages())
         else:
