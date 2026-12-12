@@ -30,7 +30,8 @@ NOTE_INSTRUCTION = (
     "carry on: the person's goals, what they asked and decided, facts with "
     "their numbers, names, dates and record links exactly as written, what was "
     "looked up and found, and anything still open. Leave out greetings and "
-    "repetition. Write plain prose under 400 words. Reply with the note only."
+    "repetition. Write plain prose under 400 words. Do not call any tool: "
+    "reply with the note only."
 )
 
 
