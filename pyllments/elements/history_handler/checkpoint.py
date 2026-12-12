@@ -44,6 +44,20 @@ class CheckpointPlan:
     kept_turns: int
 
 
+CACHED_PREFIX_BANDS = ("static", "frozen")
+
+
+def request_prefix(payloads: Iterable[Any]) -> list[Any]:
+    """The leading messages of a request that come before its history: the
+    ``static`` and ``frozen`` bands, as last sent (``LLMChatElement.last_request``)."""
+    prefix = []
+    for payload in payloads:
+        if getattr(payload.model, "band", "history") not in CACHED_PREFIX_BANDS:
+            break
+        prefix.append(payload)
+    return prefix
+
+
 def checkpoint_request(
     prefix: Iterable[Any],
     history: Any,

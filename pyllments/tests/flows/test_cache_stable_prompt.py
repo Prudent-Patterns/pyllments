@@ -107,8 +107,7 @@ async def test_a_window_rebuilt_from_its_records_sends_the_same_request():
 
 
 async def test_a_checkpoint_note_is_written_on_the_cached_prompt_and_replaces_the_old_turns():
-    from pyllments.elements.history_handler import checkpoint_request
-    from pyllments.payloads import MessagePayload
+    from pyllments.elements.history_handler import checkpoint_request, request_prefix
 
     long = "word " * 120
     script = [f"Answer one {long}", f"Answer two {long}", "So far: two questions answered.", "Three."]
@@ -118,10 +117,8 @@ async def test_a_checkpoint_note_is_written_on_the_cached_prompt_and_replaces_th
 
     plan = history.model.plan_checkpoint(0.4)
     assert plan is not None and plan.dropped_entries > 0
-    prefix = [
-        MessagePayload(role="system", content="You help.", band="static"),
-        MessagePayload(role="system", content="About Alex.", band="frozen"),
-    ]
+    prefix = request_prefix(llm.last_request)
+    assert [p.model.content for p in prefix] == ["You help.", "About Alex."]
     last_request = llm.model.requests[-1]
     note_reply = await llm.side_request(checkpoint_request(prefix, history, plan), max_tokens=500)
     side = llm.model.requests[-1]
@@ -145,3 +142,13 @@ async def test_a_checkpoint_note_is_written_on_the_cached_prompt_and_replaces_th
     assert [p.model.content for p in rebuilt.history.model.get_context_payloads()] == [
         p.model.content for p in history.model.get_context_payloads()
     ]
+
+
+async def test_a_host_between_turns_checkpoints_before_the_window_reaches_its_limit():
+    long = "word " * 120
+    flow, _llm, tools = _flow([f"Answer one {long}", f"Answer two {long}"], context_token_limit=400)
+    await _turns(flow, tools, ["Question one?", "Question two?"])
+    history = flow.history.model
+    assert history.plan_checkpoint(0.4) is None, "within its limit"
+    plan = history.plan_checkpoint(0.4, when_over=0.6)
+    assert plan is not None and plan.kept_turns >= 1

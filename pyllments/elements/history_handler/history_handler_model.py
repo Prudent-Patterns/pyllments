@@ -674,13 +674,14 @@ class HistoryHandlerModel(Model):
         window = [entry for entry in self.history if entry.seq >= self._window_start_seq]
         return self._window_prompt_size(self._project_newest_first(window))
 
-    def _cut_seq(self, fraction: float, *, force: bool = False) -> Optional[int]:
+    def _cut_seq(self, fraction: float, *, when_over: float = 1.0, force: bool = False) -> Optional[int]:
         """Where the window would start if cut to ``fraction`` of its limit, opening on a
-        user message; None when it fits (unless ``force``) or cannot shrink."""
+        user message; None while it is within ``when_over`` of its limit (unless
+        ``force``) or cannot shrink."""
         window = [entry for entry in self.history if entry.seq >= self._window_start_seq]
         newest_first = self._project_newest_first(window)
         current_size = self._window_prompt_size(newest_first)
-        if current_size <= self.context_token_limit and not force:
+        if current_size <= self.context_token_limit * when_over and not force:
             return None
 
         target = self.context_token_limit * fraction
@@ -719,15 +720,19 @@ class HistoryHandlerModel(Model):
         seq = window[start].seq
         return seq if seq != self._window_start_seq else None
 
-    def plan_checkpoint(self, fraction: float = 0.4, *, force: bool = False) -> Optional[CheckpointPlan]:
-        """Where a checkpoint would cut the window, before the next turn starts.
+    def plan_checkpoint(
+        self, fraction: float = 0.4, *, when_over: float = 1.0, force: bool = False
+    ) -> Optional[CheckpointPlan]:
+        """Where a checkpoint would cut the window to ``fraction`` of its limit.
 
-        None while the window fits its limit (unless ``force``). The host writes a
-        note covering what the cut leaves out, then calls :meth:`apply_checkpoint`.
+        None while the window is within ``when_over`` of its limit (unless
+        ``force``): a host that checkpoints between turns asks with, say, 0.8, so
+        the next turn never reaches the plain cut. The host writes a note covering
+        what the cut leaves out, then calls :meth:`apply_checkpoint`.
         """
         if self.trim_to_fraction is None or self.context_token_limit <= 0:
             return None
-        seq = self._cut_seq(fraction, force=force)
+        seq = self._cut_seq(fraction, when_over=when_over, force=force)
         if seq is None:
             return None
         window = [entry for entry in self.history if entry.seq >= self._window_start_seq]

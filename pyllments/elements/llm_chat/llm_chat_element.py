@@ -248,6 +248,7 @@ class LLMChatElement(Element):
                 # It's already a list
                 payloads = payload
 
+            self._last_request = list(payloads)
             payloads = await self._resolve_media(payloads)
             response = self._generate_with_options(payloads)
             if self.generate_content_on_emit:
@@ -263,6 +264,15 @@ class LLMChatElement(Element):
             unpack_payload_callback=unpack,
             payload_type=Union[MessagePayload, List[Union[MessagePayload, ToolUsePayload]]]
         )
+
+    @property
+    def last_request(self) -> list:
+        """The payloads of the conversation's last request, as they arrived.
+
+        What a side request repeats to be read from the provider's cache
+        (``checkpoint.request_prefix``).
+        """
+        return list(getattr(self, '_last_request', None) or [])
 
     async def side_request(
         self,

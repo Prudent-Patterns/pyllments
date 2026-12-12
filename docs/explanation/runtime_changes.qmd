@@ -176,5 +176,12 @@ is not the conversation's next request (the cache check is untouched), not a
 reply of the active run, and not emitted on a port: the host reads its
 `usage` and pays for it. The same primitive writes the conversation's card.
 
+**Between turns.** `plan_checkpoint(fraction, when_over=0.8)` plans a cut
+once the window passes 80% of its limit, so a host that checkpoints after a
+turn settles keeps the next turn from ever reaching the plain cut.
+`LLMChatElement.last_request` is the conversation's last request as it
+arrived; `request_prefix(llm.last_request)` is its `static` and `frozen`
+messages, the part of the side request that repeats it.
+
 **Still in place.** The summary-candidate ports and `SummarizerElement` are
 unchanged; for a fixed-start window the checkpoint replaces them.

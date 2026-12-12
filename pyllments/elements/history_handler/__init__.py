@@ -1,4 +1,4 @@
-from .checkpoint import NOTE_INSTRUCTION, CheckpointPlan, checkpoint_request
+from .checkpoint import NOTE_INSTRUCTION, CheckpointPlan, checkpoint_request, request_prefix
 from .history_handler_element import HistoryHandlerElement, UnfinishedPayloadError
 from .history_handler_model import HistoryHandlerModel
 from .history_projection import (
@@ -23,6 +23,7 @@ __all__ = [
     "CheckpointPlan",
     "NOTE_INSTRUCTION",
     "checkpoint_request",
+    "request_prefix",
     "HistoryHandlerElement",
     "HistoryHandlerModel",
     "HistoryEntry",
