@@ -273,6 +273,8 @@ summarizer adopts its builder, model and reply sink.
 driven by `fn(run, input)` instead of the flow's gateway or entry, for work on
 the flow between turns. The run ends with what `fn` returns, or as error with
 what it raised, unless `fn` ended it; one run at a time still holds.
+Cancelling it cancels `fn` at once (a driver has no other way to hear a
+cancel), so a turn that cancels a checkpoint is not kept waiting.
 
 ## Removed
 

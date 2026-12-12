@@ -173,7 +173,7 @@ class Flow:
         on the flow between turns, such as ``history.checkpoint()``. Its elements
         see the run as their own (its shape, its replies, its cancellation), and
         the run ends with what ``driver(run, input_value)`` returns unless it
-        ended the run itself.
+        ended the run itself. Cancelling the run cancels the driver at once.
 
         Raises :class:`RunBusyError` if another run is currently active.
         """
@@ -240,6 +240,10 @@ class Flow:
         driver: Callable[[Run, Any], Awaitable[Any]],
         input_value: Any,
     ) -> None:
+        # A driver has no other way to hear a cancel: stop it at once rather than
+        # after the run's grace period, so whatever cancelled it is not kept waiting.
+        task = asyncio.current_task()
+        run.add_cancel_hook(lambda _reason: task.cancel() if task is not None else None)
         try:
             result = driver(run, input_value)
             if asyncio.iscoroutine(result):

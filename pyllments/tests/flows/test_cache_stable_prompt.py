@@ -269,3 +269,22 @@ async def test_a_note_that_fails_leaves_the_window_as_it_was():
     assert [p.model.content for p in flow.history.model.get_context_payloads()] == before
     # Nothing is left waiting: the next checkpoint may ask again.
     assert flow.history._pending_checkpoint is None
+
+
+async def test_cancelling_a_driven_run_stops_its_driver_at_once():
+    import time
+
+    flow, _llm, _tools = _flow(["Hi."])
+    started = asyncio.Event()
+
+    async def forever(_run, _input):
+        started.set()
+        await asyncio.Event().wait()
+
+    run = flow.start(None, driver=forever)
+    await started.wait()
+    began = time.monotonic()
+    outcome = await run.cancel(reason="superseded")
+    assert outcome.status == "cancelled"
+    assert time.monotonic() - began < 1, "not after the grace period"
+    assert flow.run is None
