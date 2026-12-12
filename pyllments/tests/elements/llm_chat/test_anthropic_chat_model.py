@@ -356,3 +356,26 @@ def test_after_a_stopped_reply_the_next_request_repeats_the_last_one():
         "Next",
         "<system-note>\nRound 1 of 4.\n</system-note>",
     ]
+
+
+def test_a_tool_use_without_provider_ids_is_a_note_too():
+    from pyllments.payloads import ToolUsePayload
+
+    tool_use = ToolUsePayload(tool_calls=[{
+        "name": "lookup", "status": "succeeded", "result": "found", "parameters": {},
+    }])
+    history = [MessagePayload(role="user", content="Hello"), tool_use]
+    _url, _headers, body = _model()._request(history, stream=True)
+
+    texts = [block["text"] for block in body["messages"][0]["content"]]
+    assert texts[0] == "Hello"
+    assert texts[1].startswith("<system-note>\n") and texts[1].endswith("\n</system-note>")
+
+
+def test_an_empty_system_message_inside_the_conversation_is_left_out():
+    history = [
+        MessagePayload(role="user", content="Hello"),
+        MessagePayload(role="system", content=""),
+    ]
+    _url, _headers, body = _model()._request(history, stream=True)
+    assert body["messages"] == [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}]

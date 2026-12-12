@@ -62,3 +62,33 @@ def test_it_takes_a_model_or_its_settings_not_both():
     assert SummarizerElement(llm=llm).llm is llm
     with pytest.raises(TypeError):
         SummarizerElement(llm=llm, backend="mock")
+
+
+async def test_a_summary_cancelled_midway_leaves_nothing_to_fire_later():
+    """A cancelled note (a turn stopped the checkpoint) must not leave the inner
+    builder holding its trigger: the next request on prefix_input would send the
+    stale window to the model again, inside that turn."""
+    import asyncio
+
+    summarizer = SummarizerElement(backend="mock", output_mode="atomic", script=["One.", "Two."])
+    messages, prefix, out = _wired(summarizer)
+    gate = asyncio.Event()
+    reply_done = summarizer._on_reply
+
+    async def slow(reply):
+        await gate.wait()  # stands for the provider's request
+        return await reply_done(reply)
+
+    summarizer._sink.receive_callback = slow
+    task = asyncio.create_task(messages.async_send_payload(_conversation()))
+    await asyncio.sleep(0.02)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    gate.set()
+    sent = len(summarizer.llm.model.requests)
+
+    await prefix.async_send_payload([MessagePayload(role="system", content="You help.", band="static")])
+    await asyncio.sleep(0.02)
+
+    assert len(summarizer.llm.model.requests) == sent
+    assert out.received_payloads == []

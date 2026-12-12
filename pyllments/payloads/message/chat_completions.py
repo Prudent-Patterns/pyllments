@@ -62,11 +62,12 @@ def system_note(text: str) -> str:
     return f"<{SYSTEM_NOTE_TAG}>\n{text}\n</{SYSTEM_NOTE_TAG}>"
 
 
-def _as_system_note(entry: dict[str, Any]) -> dict[str, Any]:
+def _as_system_note(entry: dict[str, Any]) -> dict[str, Any] | None:
+    """The user text a later system message is sent as; None for an empty one."""
     content = entry.get("content")
     if isinstance(content, list):
         raise ValueError("A system message carries text only, not images or documents")
-    return {"role": "user", "content": system_note(content or "")}
+    return {"role": "user", "content": system_note(content)} if content else None
 
 
 def message_entries(payloads: Iterable[Any]) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
@@ -89,16 +90,26 @@ def message_entries(payloads: Iterable[Any]) -> list[tuple[dict[str, Any], dict[
     from pyllments.payloads.tool_use.tool_use_payload import ToolUsePayload
 
     entries: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+    conversing = False
+
+    def add(entry: dict[str, Any], reasoning: dict[str, Any] | None) -> None:
+        nonlocal conversing
+        if entry["role"] in _SYSTEM_ROLES:
+            if conversing:
+                entry = _as_system_note(entry)
+                if entry is None:
+                    return
+        else:
+            conversing = True
+        entries.append((entry, reasoning))
+
     for payload in payloads:
         if isinstance(payload, MessagePayload):
-            entry = message_to_chat_completion(payload)
-            if entry["role"] in _SYSTEM_ROLES and any(
-                message["role"] not in _SYSTEM_ROLES for message, _ in entries
-            ):
-                entry = _as_system_note(entry)
-            entries.append((entry, payload.model.reasoning))
+            add(message_to_chat_completion(payload), payload.model.reasoning)
         elif isinstance(payload, ToolUsePayload):
-            entries.extend((message_to_chat_completion(m), None) for m in payload.to_messages())
+            # Records without provider ids render as a system message: a note too.
+            for message in payload.to_messages():
+                add(message_to_chat_completion(message), None)
         else:
             raise TypeError(
                 f"Cannot send a {type(payload).__name__} to a chat model; "
