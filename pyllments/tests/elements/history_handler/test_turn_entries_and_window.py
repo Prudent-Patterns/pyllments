@@ -22,8 +22,7 @@ from pyllments.payloads import MessagePayload
 
 
 def _model(**params) -> HistoryHandlerModel:
-    defaults = {"context_token_limit": 8000, "summary_token_threshold": 0,
-                "projection_tiers": {0: {}}, "tokenizer_model": "gpt-4o"}
+    defaults = {"context_token_limit": 8000, "projection_tiers": {0: {}}, "tokenizer_model": "gpt-4o"}
     return HistoryHandlerModel(**{**defaults, **params})
 
 
@@ -77,7 +76,7 @@ async def test_a_window_message_is_stored_until_it_leaves():
 @pytest.mark.asyncio
 async def test_a_notice_through_the_ingest_door_emits_nothing():
     history = HistoryHandlerElement(
-        context_token_limit=8000, summary_token_threshold=0,
+        context_token_limit=8000,
         projection_tiers={0: {}}, tokenizer_model="gpt-4o",
     )
     notices = PipeElement(name="notices")

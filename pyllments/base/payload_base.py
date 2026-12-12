@@ -46,7 +46,6 @@ class Payload(Component):
         *,
         entry_id: str | None = None,
         raw_token_count: int | None = None,
-        summarized: bool = False,
         metadata: dict | None = None,
     ) -> dict:
         """Serialize this payload into the canonical record dict (tokens, usage, metadata)."""
@@ -56,7 +55,6 @@ class Payload(Component):
             self,
             entry_id=entry_id,
             raw_token_count=raw_token_count,
-            summarized=summarized,
             metadata=metadata,
         )
 

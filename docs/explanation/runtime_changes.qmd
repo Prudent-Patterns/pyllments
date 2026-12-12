@@ -2,7 +2,8 @@
 title: "Runtime changes: failures, cache-stable context, parts, compaction"
 ---
 
-Change notes for the `fortify-runtime` branch (December 2026). Each note says
+Change notes for the `fortify-runtime` branch and its follow-up
+`summarizer-notes` (sections 7 to 9 and the rewrite of 6), December 2026. Each note says
 what a payload, port or element now means, when it fires, and what a flow
 author can now rely on. The aim: the prompt a flow sends only ever grows at
 its end between checkpoints, so every provider's prefix cache keeps matching,
@@ -165,23 +166,30 @@ when the host wrote none.
 the window's size (it measured the old window); records mark the floor
 (`anchor_floor`). Without this the turn after a checkpoint would cut again.
 
-**`checkpoint_request(prefix, history, plan)`** builds the side request: the
-flow's prefix payloads, the window as last sent, and an instruction
-(`NOTE_INSTRUCTION`). Everything but the instruction repeats the last
-request, so the provider reads it from its cache.
+**Writing the note.** The history handler asks for it on a port and takes it
+back on another; what writes it is an ordinary element, by default a
+`SummarizerElement` (section 8):
 
-**`LLMChatElement.side_request(payloads, model=, max_tokens=, effort=)`**
-sends one request beside the conversation and returns the finished reply. It
-is not the conversation's next request (the cache check is untouched), not a
-reply of the active run, and not emitted on a port: the host reads its
-`usage` and pays for it. The same primitive writes the conversation's card.
+| Port | Payload | When |
+|---|---|---|
+| `checkpoint_output` (new, out) | the window as the model reads it: the note, then the window's messages and tool uses | once per `checkpoint()` that has a cut to make |
+| `note_input` (new, in) | `MessagePayload`, the note | answers the `checkpoint_output` just sent; applied with the cut, both at once |
 
-**Between turns.** `plan_checkpoint(fraction, when_over=0.8)` plans a cut
-once the window passes 80% of its limit, so a host that checkpoints after a
-turn settles keeps the next turn from ever reaching the plain cut.
-`LLMChatElement.last_request` is the conversation's last request as it
-arrived; `request_prefix(llm.last_request)` is its `static` and `frozen`
-messages, the part of the side request that repeats it.
+**`await history.checkpoint(fraction=0.4, when_over=1.0, force=False)`** plans
+the cut, sends the window, waits for the note and applies it. It returns
+whether a note went in (False when nothing is due); it raises
+`StaleCheckpoint` when the history changed before the note came back, and
+whatever writing the note raised (an empty note is an error). Either way
+nothing changes and the next call may ask again. A note that arrives with no
+checkpoint waiting is refused.
+
+**Between turns.** A host runs it as a run of its own on the flow
+(`flow.start(None, shape=..., driver=lambda run, _: history.checkpoint(0.4,
+when_over=0.8))`, section 9): the summarizer's model reads that run's shape
+(model, effort, `max_tokens`), its reply joins `run.replies` for the host to
+charge, and a new turn cancels it like any run. `when_over=0.8` plans a cut
+once the window passes 80% of its limit, so the next turn never reaches the
+plain cut.
 
 **Measuring the window.** A reply's reported input counts the whole request,
 not only the window, so a window sized from it (the G7 anchor) was cut early by
@@ -195,5 +203,85 @@ turn's cut). A plan carries `made_at`, the history it was made on;
 `apply_checkpoint` raises `StaleCheckpoint` once an entry was added or left or
 the window moved, so a host racing a turn cannot apply a note that misses it.
 
-**Still in place.** The summary-candidate ports and `SummarizerElement` are
-unchanged; for a fixed-start window the checkpoint replaces them.
+## 7. Notes inside the conversation are tagged user text
+
+**Why.** Anthropic accepts a system message inside the conversation only when
+an assistant reply follows it, so the adapter sent a turn notice as a system
+message after a normal turn but folded it into the user's text after a Stop
+or a failed reply. The earlier turn's bytes changed and the prompt cache missed
+once. Gemini takes system instructions only at the top; providers disagree.
+
+**Now.** `message_entries` (the one serializer every backend starts from)
+keeps system messages before the first conversational one as system messages.
+A later one (a turn notice, "You stopped this reply") is sent, for every
+provider, as user text in `<system-note>` tags (`SYSTEM_NOTE_TAG`,
+`system_note(text)`). Its form never depends on what follows, so a stopped
+turn's next request repeats the last one exactly. The system prompt should say
+the tag carries notes from the host, not from the person. The ledger is
+unchanged: the message is still `role="system"` there, so turns, lifetimes and
+records read as before.
+
+**Proof.** `tests/elements/llm_chat/test_anthropic_chat_model.py::
+test_after_a_stopped_reply_the_next_request_repeats_the_last_one`.
+
+## 8. SummarizerElement: messages in, one summary out
+
+**Why.** The old summarizer ran its own model setup (OpenRouter or LiteLLM)
+with its own prompt, so its request shared no opening bytes with the
+conversation's and paid full price for the whole window. A summary written on
+the conversation's cached prompt costs about a tenth of that.
+
+**What it is.** Two ordinary elements wired inside one: a
+`ContextBuilderElement` (`summarizer.builder`) lays out
+`[opening of the last request] + messages + instruction` and an
+`LLMChatElement` (`summarizer.llm`) answers it. Give it an `llm`, or the
+keyword arguments of one.
+
+| Port | Payload | Meaning |
+|---|---|---|
+| `messages_emit_input` | list of `MessagePayload` / `ToolUsePayload` | the messages to summarize; each arrival writes one summary |
+| `prefix_input` | list of `MessagePayload`, optional | a request whose `static` and `frozen` opening the summary repeats; wire the conversation's builder here |
+| `tools_input` | `StructuredPayload`, optional | the conversation's tools, which providers cache as part of the prompt; the instruction says not to call them |
+| `summary_output` | `MessagePayload` | the model's finished reply, with its usage, once per arrival |
+
+`instruction` (a param, default `NOTE_INSTRUCTION`) is the request's last
+message, so it never breaks the cached opening. Its ports are the inner
+elements' own ports, so wiring to it is wiring to them.
+
+```python
+summarizer = SummarizerElement(**backend_params)
+builder.ports.messages_output > summarizer.ports.prefix_input
+tools.ports.tools_output > summarizer.ports.tools_input
+history.ports.checkpoint_output > summarizer.ports.messages_emit_input
+summarizer.ports.summary_output > history.ports.note_input
+```
+
+**Proof.** `tests/flows/test_cache_stable_prompt.py::
+test_a_checkpoint_note_is_written_on_the_cached_prompt_and_replaces_the_old_turns`:
+the note's request starts with the conversation's last request and its reply,
+carries the same tools, runs on the checkpoint's run (its `max_tokens`, its
+replies) and the next turn reads the note after the fixed context.
+`tests/elements/summarizer/test_summarizer_element.py` covers it alone.
+
+## 9. Elements built from elements; runs driven by a task
+
+**`Element.adopt(*children)`** makes elements part of another: they join any
+Flow it joins and see its active run. `element.children` lists them. The
+summarizer adopts its builder, model and reply sink.
+
+**`flow.start(input, shape=..., driver=fn)`** (and `astart`) runs one run
+driven by `fn(run, input)` instead of the flow's gateway or entry, for work on
+the flow between turns. The run ends with what `fn` returns, or as error with
+what it raised, unless `fn` ended it; one run at a time still holds.
+Cancelling it cancels `fn` at once (a driver has no other way to hear a
+cancel), so a turn that cancels a checkpoint is not kept waiting.
+
+## Removed
+
+| Removed | Use instead |
+|---|---|
+| The old `SummarizerElement` (own OpenRouter/LiteLLM model, `summary_request_emit_input`, `payloads_emit_input`) | the new `SummarizerElement` (section 8) |
+| History handler `summary_input`, `summary_candidate_output`, `summary_token_threshold`, `get_summary_request`, `accept_summary_artifact` | `checkpoint()`, `checkpoint_output`, `note_input` |
+| `summarized` on history entries, records and the SQLite store (`mark_summarized`) | a checkpoint note; records with the old key still load |
+| `payloads/structured/summary_contract.py` (summary request and artifact `StructuredPayload`s) | a note is a `MessagePayload` |
+| `LLMChatElement.side_request`, `LLMChatElement.last_request`, `checkpoint_request`, history-handler `request_prefix` and `NOTE_INSTRUCTION` | the summarizer's `prefix_input`; `request_prefix` and `NOTE_INSTRUCTION` live in `pyllments.elements.summarizer` |

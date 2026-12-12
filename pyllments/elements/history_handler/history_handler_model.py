@@ -7,13 +7,8 @@ from typing import Any, List, Optional, Union
 import param
 
 from pyllments.base.model_base import Model
-from pyllments.payloads import MessagePayload, StructuredPayload, ToolUsePayload
+from pyllments.payloads import MessagePayload, ToolUsePayload
 from pyllments.payloads.message.parts import has_media
-from pyllments.payloads.structured.summary_contract import (
-    build_summary_request,
-    is_summary_artifact,
-    summary_artifact_entry_ids,
-)
 from pyllments.runtime.scheduler import schedule_task
 
 from .history_projection import (
@@ -47,8 +42,7 @@ class HistoryHandlerModel(Model):
     """
     Raw history ledger with token-tiered projection for context emission.
 
-    Stores original payloads in ``history``. Context and summarization candidates are
-    derived at emit time. Optional persistence uses a pluggable HistoryStore.
+    Stores original payloads in ``history``. Context is derived at emit time. Optional persistence uses a pluggable HistoryStore.
     """
 
     history_token_limit = param.Integer(
@@ -91,12 +85,6 @@ class HistoryHandlerModel(Model):
             "forward one message at a time."
         ),
     )
-    summary_token_threshold = param.Integer(
-        default=8000,
-        bounds=(0, None),
-        doc="Raw entries older than this token distance from newest are eligible for summarization.",
-    )
-
     tokenizer_model = param.String(default="gpt-4o")
 
     persist = param.Boolean(default=False)
@@ -108,7 +96,6 @@ class HistoryHandlerModel(Model):
             self.projection_tiers,
             self.context_token_limit,
         )
-        self._last_summary_candidate_entry_ids: List[str] = []
 
         self._history_store: Optional[HistoryStore] = history_store
         if self.persist and self._history_store is None:
@@ -178,7 +165,6 @@ class HistoryHandlerModel(Model):
                     raw_token_count=raw_tokens,
                     timestamp=record.timestamp,
                     entry_id=record.entry_id,
-                    summarized=record.summarized,
                     metadata=record.metadata,
                 )
             )
@@ -260,7 +246,6 @@ class HistoryHandlerModel(Model):
                 entry.entry_id,
                 entry.payload,
                 entry.raw_token_count,
-                entry.summarized,
                 metadata=entry.metadata,
             )
             if record is None:
@@ -271,7 +256,6 @@ class HistoryHandlerModel(Model):
                 "payload_type": record.payload_type,
                 "payload_data": record.payload_data,
                 "raw_token_count": record.raw_token_count,
-                "summarized": record.summarized,
                 "metadata": dict(record.metadata or {}),
             }
             if entry.seq == self._window_start_seq:
@@ -304,7 +288,6 @@ class HistoryHandlerModel(Model):
         self._turn = 0
         self._pending_append_records.clear()
         self._pending_delete_ids.clear()
-        self._last_summary_candidate_entry_ids.clear()
 
         entries: List[HistoryEntry] = []
         window_start_id: Optional[str] = None
@@ -342,7 +325,6 @@ class HistoryHandlerModel(Model):
                     payload_type=str(raw.get("payload_type") or ""),
                     payload_data=dict(raw.get("payload_data") or {}),
                     raw_token_count=int(raw.get("raw_token_count") or 0),
-                    summarized=bool(raw.get("summarized", False)),
                     metadata=dict(raw.get("metadata") or {}),
                 )
             else:
@@ -367,7 +349,6 @@ class HistoryHandlerModel(Model):
                     raw_token_count=raw_tokens,
                     timestamp=record.timestamp,
                     entry_id=record.entry_id,
-                    summarized=record.summarized,
                     metadata=record.metadata,
                 )
             )
@@ -442,7 +423,6 @@ class HistoryHandlerModel(Model):
                 entry.entry_id,
                 entry.payload,
                 entry.raw_token_count,
-                entry.summarized,
                 metadata=entry.metadata,
             )
             if record is not None:
@@ -511,24 +491,6 @@ class HistoryHandlerModel(Model):
 
     def load_tool_use(self, tool_use: ToolUsePayload):
         self.load_entries([tool_use])
-
-    def mark_summary_candidates_summarized(self, entry_ids: List[str]):
-        """Mark raw ledger entries covered by an accepted summary artifact."""
-        id_set = set(entry_ids)
-        for entry in self.history:
-            if entry.entry_id in id_set:
-                entry.summarized = True
-        if self._history_store is not None and entry_ids:
-            self._track_sync_task(self._schedule_task(self._mark_summarized_async(entry_ids)))
-
-    async def _mark_summarized_async(self, entry_ids: List[str]):
-        if self._history_store is None:
-            return
-        try:
-            await self._history_store.mark_summarized(entry_ids)
-        except Exception as e:
-            if self.logger:
-                self.logger.error(f"Error marking summarized records: {e}")
 
     def _entries_newest_first(self) -> List[HistoryEntry]:
         return list(reversed(self.history))
@@ -890,82 +852,6 @@ class HistoryHandlerModel(Model):
     def note(self) -> Optional[MessagePayload]:
         """The checkpoint note shown before the window, if one was written."""
         return self._note.payload if self._note is not None else None
-
-    def _collect_summary_candidates(self) -> tuple[List[Any], List[str]]:
-        if not self.history or self.summary_token_threshold <= 0:
-            return [], []
-
-        entries_chronological = list(self.history)
-        cumulative_from_newest = 0
-        distances: List[int] = [0] * len(entries_chronological)
-
-        for i in range(len(entries_chronological) - 1, -1, -1):
-            distances[i] = cumulative_from_newest
-            cumulative_from_newest += entries_chronological[i].raw_token_count
-
-        candidates: List[Any] = []
-        candidate_entry_ids: List[str] = []
-        for entry, distance in zip(entries_chronological, distances):
-            if _lives_for_window(entry.payload):
-                continue
-            if distance >= self.summary_token_threshold and not entry.summarized:
-                candidates.append(entry.payload)
-                candidate_entry_ids.append(entry.entry_id)
-        return candidates, candidate_entry_ids
-
-    def get_summary_candidate_payloads(self) -> List[Any]:
-        """Return raw candidate payloads (legacy helper). Prefer :meth:`get_summary_request`."""
-        candidates, candidate_entry_ids = self._collect_summary_candidates()
-        if candidates:
-            self._last_summary_candidate_entry_ids = candidate_entry_ids
-        return candidates
-
-    def get_summary_request(self) -> Optional[StructuredPayload]:
-        """Build a summarization request for eligible unsummarized ledger spans."""
-        candidates, candidate_entry_ids = self._collect_summary_candidates()
-        if not candidates:
-            return None
-        self._last_summary_candidate_entry_ids = candidate_entry_ids
-        return build_summary_request(
-            source_payloads=candidates,
-            source_entry_ids=candidate_entry_ids,
-        )
-
-    def accept_summary_artifact(self, artifact: Any):
-        import time
-
-        entry_ids_to_mark: List[str] = []
-
-        if is_summary_artifact(artifact):
-            data = artifact.model.data or {}
-            wrapped = HistoryEntry(
-                payload=artifact,
-                raw_token_count=max(1, payload_token_count(artifact, self.tokenizer_model)),
-                timestamp=float(data.get("timestamp") or time.time()),
-                entry_id=new_entry_id(),
-            )
-            entry_ids_to_mark = summary_artifact_entry_ids(artifact)
-        elif self._is_supported_payload(artifact):
-            wrapped = self._wrap_payload(artifact)
-            if self._last_summary_candidate_entry_ids:
-                entry_ids_to_mark = list(self._last_summary_candidate_entry_ids)
-                self._last_summary_candidate_entry_ids = []
-        elif hasattr(artifact, "model"):
-            ts = getattr(artifact.model, "timestamp", None) or time.time()
-            wrapped = HistoryEntry(
-                payload=artifact,
-                raw_token_count=max(1, payload_token_count(artifact, self.tokenizer_model)),
-                timestamp=float(ts),
-                entry_id=new_entry_id(),
-            )
-        else:
-            wrapped = None
-
-        if wrapped is not None:
-            self.update_history(wrapped)
-        if entry_ids_to_mark:
-            self.mark_summary_candidates_summarized(entry_ids_to_mark)
-        self.param.trigger("history")
 
     @staticmethod
     def _is_supported_payload(payload: Any) -> bool:

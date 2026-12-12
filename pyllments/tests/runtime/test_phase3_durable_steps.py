@@ -35,7 +35,6 @@ def _build_chat_flow(
         context_token_limit=8000,
         history_token_limit=16000,
         trim_to_fraction=0.75,
-        summary_token_threshold=0,
         projection_tiers={0: {}},
     )
     llm = LLMChatElement(

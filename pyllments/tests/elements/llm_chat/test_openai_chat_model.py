@@ -52,7 +52,7 @@ def test_request_is_stateless_and_keeps_every_message_in_place():
         {"role": "user", "content": "Find a."},
         {"type": "function_call", "call_id": "call_1", "name": "search", "arguments": '{"q": "a"}'},
         {"type": "function_call_output", "call_id": "call_1", "output": "a: found"},
-        {"role": "system", "content": "Round 2 of 4."},
+        {"role": "user", "content": "<system-note>\nRound 2 of 4.\n</system-note>"},
     ]
 
 

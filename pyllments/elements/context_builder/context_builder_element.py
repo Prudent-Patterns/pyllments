@@ -325,7 +325,15 @@ class ContextBuilderElement(Element):
             order = self._get_message_order(kwargs, self._pending_trigger)
 
             start_time = time.perf_counter()
-            emitted = await self._process_messages(messages_output, order)
+            try:
+                emitted = await self._process_messages(messages_output, order)
+            except BaseException:
+                # A delivery that failed or was cancelled (its run was) must not
+                # leave the trigger held: a later arrival on any port would take
+                # it as feeding this one and emit the stale context again.
+                self._clear_consumed_ports(order)
+                self._release_processing_lock()
+                raise
             self.logger.debug(
                 "ContextBuilderElement: building trigger '{}' took {:.4f}s",
                 self._pending_trigger,

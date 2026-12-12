@@ -1,104 +1,74 @@
 ---
 title: "SummarizerElement"
-description: "Summarizes history spans and emits structured summary artifacts"
+description: "Turns a list of messages into one summary, on the conversation's cached prompt"
 ---
 
-`SummarizerElement` condenses a span of history payloads into a `StructuredPayload`
-with `data["type"] == "summary"`. It sits behind
-`HistoryHandlerElement.summary_candidate_output`, which emits a structured summary
-request when older entries are eligible for summarization.
+`SummarizerElement` takes a list of messages and returns one summary of them,
+written by a model. It is two ordinary elements wired inside one: a
+[ContextBuilderElement](../ContextBuilderElement/index.qmd) (`summarizer.builder`)
+lays out the request and an [LLMChatElement](../LLMChatElement/index.qmd)
+(`summarizer.llm`) answers it. The request is
 
-There is no dedicated summary payload class. The request and returned artifact
-are both `StructuredPayload` instances whose `data` fields follow the
-[Structured Summary Contract](../../explanation/StructuredSummary.qmd).
+```
+[the opening of the last request on prefix_input] + the messages + the instruction
+```
 
-The element uses an internal chat model backend (`openrouter` by default, or
-`litellm`) in atomic mode. `summary_output` only emits after the LLM response text
-has been resolved.
+Wire `prefix_input` to the conversation's context builder and `tools_input` to
+its tools, and the summary request starts exactly as the conversation's last
+request did: the provider reads all of it from its prompt cache, and only the
+instruction is new. The instruction comes last so it never breaks that match.
+
+A [HistoryHandlerElement](../HistoryHandlerElement/index.qmd) uses it to write
+checkpoint notes.
 
 ## Instantiation
 
 ```python
 from pyllments.elements import SummarizerElement
 
-summarizer_el = SummarizerElement(
-    model_name="openai/gpt-4o-mini",
-    summary_instructions="Summarize the conversation for future context.",
-)
+summarizer = SummarizerElement(backend="anthropic", model_name="claude-haiku-5-5", api_key=...)
+# or with a model built elsewhere
+summarizer = SummarizerElement(llm=LLMChatElement(**settings), instruction="Sum it up.")
 ```
 
 **Arguments:**
 
-`backend`: Literal['openrouter', 'litellm'] = 'openrouter'<br>
-<span class="tab">Selects the LLM backend used for summarization.</span>
-`model_name`: str = 'openai/gpt-4o-mini'<br>
-<span class="tab">The backend model name. Passed through to the internal chat model.</span>
-`model_args`: dict = {}<br>
-<span class="tab">Additional provider request arguments such as temperature.</span>
-`base_url`: str = None<br>
-<span class="tab">LiteLLM-only. Base URL for a custom or local model endpoint.</span>
-`api_key`: str = None<br>
-<span class="tab">Optional API key passed to the backend model. OpenRouter also reads `OPENROUTER_API_KEY` from the environment.</span>
-`summary_instructions`: str<br>
-<span class="tab">System instructions describing what the summary should preserve and omit.</span>
-`summary_format_prompt`: str<br>
-<span class="tab">Final user prompt sent after the source payloads to request the summary output.</span>
-`strategy`: str = 'default'<br>
-<span class="tab">Optional label stored on the emitted summary structured payload.</span>
+`llm: LLMChatElement = None`<br>
+<span class="tab">The model that writes the summary. Without one, the keyword arguments that are not the summarizer's own build an `LLMChatElement`; giving both is an error.</span>
+`instruction: str = NOTE_INSTRUCTION`<br>
+<span class="tab">The request's last message (a user message). The default asks for a checkpoint note: goals, decisions, exact facts, what was looked up, what is open, under 400 words, no tool calls.</span>
+
+When it runs on a Flow's run, the model reads that run's shape (model, effort,
+`max_tokens`) and its reply joins `run.replies`, so the host meters it like any
+other request.
 
 ### Input Ports
 
 | Port Name | Payload Type | Behavior |
 |-----------|--------------|----------|
-| `summary_request_emit_input` | `StructuredPayload` (`type: summary_request`) | Converts source payloads into messages, asks the LLM for a summary, and emits a structured summary artifact with the same `source_entry_ids`. |
-| `payloads_emit_input` | `MessagePayload`, `ToolUsePayload`, or lists of those payloads | Ad hoc summarization path. Emits a structured summary without history entry IDs. |
+| `messages_emit_input` | list of `MessagePayload` / `ToolUsePayload` | The messages to summarize, as a model reads them. Each arrival writes one summary. |
+| `prefix_input` | list of `MessagePayload` | Optional. A request whose opening the summary repeats: its leading `static` and `frozen` messages (`MessageModel.band`) are kept until the next arrives. |
+| `tools_input` | `StructuredPayload` | Optional. The conversation's tools: providers cache tool definitions as part of the prompt. The instruction tells the model not to call them. |
 
-:: {.hover}
+: {.hover}
 
 ### Output Ports
 
 | Port Name | Payload Type | Behavior |
 |-----------|--------------|----------|
-| `summary_output` | `StructuredPayload` (`type: summary`) | Emits the resolved summary text and metadata. Usually connected to `HistoryHandlerElement.summary_input`. |
+| `summary_output` | `MessagePayload` | The model's finished reply, with its usage. Once per arrival on `messages_emit_input`. |
 
-:: {.hover}
+: {.hover}
 
-## History Wiring
-
-```python
-history_handler_el.ports.summary_candidate_output > summarizer_el.ports.summary_request_emit_input
-summarizer_el.ports.summary_output > history_handler_el.ports.summary_input
-```
-
-See [Structured Summary Contract](../../explanation/StructuredSummary.qmd) for the
-`data` field shapes and helper builders.
-
-## Message Assembly
-
-1. A system message from `summary_instructions`.
-2. Source payloads converted to `MessagePayload` using the same conversion map as `ContextBuilderElement`.
-3. A final user message from `summary_format_prompt`.
-
-## Summary Artifact Fields
-
-| Field | Description |
-|-------|-------------|
-| `content` | The resolved summary text. |
-| `source_entry_ids` | History ledger entry IDs covered by this summary. |
-| `strategy` | Optional summarization strategy label. |
-| `model_name` | Backend model that produced the summary. |
-| `timestamp` | Creation time for the artifact. |
-
-The framework code builds these artifacts with
-`build_summary_artifact()` from
-`pyllments.payloads.structured.summary_contract`.
-
-## Ad Hoc Summarization
+## Checkpoint wiring
 
 ```python
-some_element.ports.payloads_output > summarizer_el.ports.payloads_emit_input
-summarizer_el.ports.summary_output > downstream_el.ports.summary_input
-```
+builder.ports.messages_output > summarizer.ports.prefix_input
+tools.ports.tools_output > summarizer.ports.tools_input
+history.ports.checkpoint_output > summarizer.ports.messages_emit_input
+summarizer.ports.summary_output > history.ports.note_input
 
-Because this path does not carry ledger IDs, a history handler that receives the
-summary will append it but cannot mark prior entries as summarized.
+flow = Flow([gateway, history, llm, builder, tools, summarizer], gateway=gateway, history=history)
+run = flow.start(None, shape=RunShape(max_tokens=800),
+                 driver=lambda run, _: history.checkpoint(0.4, when_over=0.8))
+```

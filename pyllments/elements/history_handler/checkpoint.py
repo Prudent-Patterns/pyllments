@@ -3,36 +3,20 @@ A checkpoint: the one moment a fixed-start window changes what came before.
 
 Between checkpoints a window only grows at its end, so every request repeats
 the one before it and a provider's prompt cache keeps matching. When it has
-outgrown its limit, the host asks the model for a note on everything so far,
-as a side request on the conversation as it stands (read from the cache),
-then cuts the window with the note in front of it:
+outgrown its limit, a note on everything so far goes in front of a cut window:
 
-    plan = history.plan_checkpoint(0.4)
-    if plan:
-        reply = await llm.side_request(checkpoint_request(prefix, history))
-        history.apply_checkpoint(await reply.model.aget_message(), plan)
+    await history.checkpoint(0.4, when_over=0.8)
 
-The host owns when this happens and what it costs: it holds and charges the
-side request like any other.
+The history handler plans the cut, sends the window on ``checkpoint_output``
+to what writes notes (a SummarizerElement, whose request repeats the
+conversation's last one and is read from the cache), and applies the note
+that comes back on ``note_input``. The host owns when this happens and what it
+costs: it runs it on the flow as a run of its own (``flow.start(driver=...)``).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Iterable
-
-from pyllments.payloads.message.message_payload import MessagePayload
-
-NOTE_INSTRUCTION = (
-    "Write the note that will stand for this conversation so far: the older "
-    "part of it is about to leave your context, and only the last {kept_turns} "
-    "turn(s) stay word for word after the note. Keep what a reader needs to "
-    "carry on: the person's goals, what they asked and decided, facts with "
-    "their numbers, names, dates and record links exactly as written, what was "
-    "looked up and found, and anything still open. Leave out greetings and "
-    "repetition. Write plain prose under 400 words. Do not call any tool: "
-    "reply with the note only."
-)
 
 
 class StaleCheckpoint(ValueError):
@@ -52,36 +36,3 @@ class CheckpointPlan:
     dropped_entries: int
     dropped_tokens: int
     kept_turns: int
-
-
-CACHED_PREFIX_BANDS = ("static", "frozen")
-
-
-def request_prefix(payloads: Iterable[Any]) -> list[Any]:
-    """The leading messages of a request that come before its history: the
-    ``static`` and ``frozen`` bands, as last sent (``LLMChatElement.last_request``)."""
-    prefix = []
-    for payload in payloads:
-        if getattr(payload.model, "band", "history") not in CACHED_PREFIX_BANDS:
-            break
-        prefix.append(payload)
-    return prefix
-
-
-def checkpoint_request(
-    prefix: Iterable[Any],
-    history: Any,
-    plan: CheckpointPlan,
-    *,
-    instruction: str = NOTE_INSTRUCTION,
-) -> list[Any]:
-    """The side request that writes a checkpoint note.
-
-    ``prefix`` is what the flow sends before its history (its system prompt and
-    context, as the same payloads); then the window as last sent, then the
-    instruction as a user message. Everything but the instruction repeats the
-    last request, so the provider reads it from its cache.
-    """
-    model = getattr(history, "model", history)
-    ask = MessagePayload(role="user", content=instruction.format(kept_turns=plan.kept_turns))
-    return [*prefix, *model.get_context_payloads(), ask]

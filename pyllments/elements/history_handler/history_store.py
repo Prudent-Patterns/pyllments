@@ -189,7 +189,6 @@ def payload_to_record(
     entry_id: str,
     payload: Any,
     raw_token_count: int,
-    summarized: bool = False,
     metadata: Optional[dict[str, Any]] = None,
 ) -> Optional["HistoryRecord"]:
     """Build a HistoryRecord from a payload, or None if unsupported."""
@@ -212,7 +211,6 @@ def payload_to_record(
         payload_type=payload_type,
         payload_data=serializer(payload),
         raw_token_count=raw_token_count,
-        summarized=summarized,
         metadata=merged_meta,
     )
 
@@ -237,7 +235,6 @@ def payload_to_dict(
     *,
     entry_id: Optional[str] = None,
     raw_token_count: Optional[int] = None,
-    summarized: bool = False,
     metadata: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Serialize a finished payload into the one canonical record dict (G12/2b)."""
@@ -251,7 +248,6 @@ def payload_to_dict(
         entry_id or new_entry_id(),
         payload,
         int(tokens),
-        summarized=summarized,
         metadata=metadata,
     )
     if record is None:
@@ -262,7 +258,6 @@ def payload_to_dict(
         "payload_type": record.payload_type,
         "payload_data": record.payload_data,
         "raw_token_count": record.raw_token_count,
-        "summarized": record.summarized,
         "metadata": dict(record.metadata or {}),
     }
 
@@ -278,7 +273,6 @@ def dict_to_payload(raw: dict[str, Any] | "HistoryRecord") -> Any:
             payload_type=str(raw.get("payload_type") or ""),
             payload_data=dict(raw.get("payload_data") or {}),
             raw_token_count=int(raw.get("raw_token_count") or 0),
-            summarized=bool(raw.get("summarized", False)),
             metadata=dict(raw.get("metadata") or {}),
         )
     else:
@@ -302,7 +296,6 @@ class HistoryRecord:
     payload_type: str
     payload_data: dict
     raw_token_count: int
-    summarized: bool = False
     metadata: dict = field(default_factory=dict)
 
 
@@ -314,8 +307,6 @@ class HistoryStore(Protocol):
     async def append_records(self, records: List[HistoryRecord]) -> None: ...
 
     async def delete_records(self, entry_ids: List[str]) -> None: ...
-
-    async def mark_summarized(self, entry_ids: List[str]) -> None: ...
 
 
 class SQLiteHistoryStore:
@@ -345,7 +336,6 @@ class SQLiteHistoryStore:
                 "payload_type": str,
                 "payload_data": str,
                 "raw_token_count": int,
-                "summarized": int,
                 "metadata": str,
             },
             pk="entry_id",
@@ -363,7 +353,6 @@ class SQLiteHistoryStore:
                         payload_type=row["payload_type"],
                         payload_data=json.loads(row["payload_data"]),
                         raw_token_count=int(row["raw_token_count"]),
-                        summarized=bool(row["summarized"]),
                         metadata=json.loads(row.get("metadata") or "{}"),
                     )
                 )
@@ -381,7 +370,6 @@ class SQLiteHistoryStore:
                 "payload_type": r.payload_type,
                 "payload_data": json.dumps(r.payload_data),
                 "raw_token_count": r.raw_token_count,
-                "summarized": int(r.summarized),
                 "metadata": json.dumps(r.metadata),
             }
             for r in records
@@ -397,10 +385,3 @@ class SQLiteHistoryStore:
                 "entry_id IN (" + ",".join("?" * len(entry_ids)) + ")",
                 entry_ids,
             )
-
-    async def mark_summarized(self, entry_ids: List[str]) -> None:
-        if not entry_ids:
-            return
-        with self.db.conn:
-            for entry_id in entry_ids:
-                self.table.update(entry_id, {"summarized": 1})

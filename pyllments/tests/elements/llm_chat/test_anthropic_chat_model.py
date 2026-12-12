@@ -78,7 +78,7 @@ def _thinking_tool_reply() -> list[dict]:
     ]
 
 
-def test_request_puts_leading_system_in_system_and_keeps_the_notice_in_place():
+def test_request_puts_leading_system_in_system_and_the_notice_in_the_user_turn():
     url, headers, body = _model()._request(_tool_turn(), stream=True)
 
     assert url == "https://api.anthropic.com/v1/messages"
@@ -88,8 +88,11 @@ def test_request_puts_leading_system_in_system_and_keeps_the_notice_in_place():
         {"type": "text", "text": "Be brief."},
         {"type": "text", "text": "Subject: Alex.", "cache_control": {"type": "ephemeral"}},
     ]
-    assert [m["role"] for m in body["messages"]] == ["user", "assistant", "user", "system"]
-    assert body["messages"][-1] == {"role": "system", "content": "Round 2 of 4."}
+    # The notice after the tool results joins their user turn as tagged text.
+    assert [m["role"] for m in body["messages"]] == ["user", "assistant", "user"]
+    assert body["messages"][-1]["content"][-1] == {
+        "type": "text", "text": "<system-note>\nRound 2 of 4.\n</system-note>",
+    }
 
 
 def test_parallel_tool_results_share_one_user_turn_after_the_tool_use_blocks():
@@ -100,7 +103,7 @@ def test_parallel_tool_results_share_one_user_turn_after_the_tool_use_blocks():
         {"type": "tool_use", "id": "toolu_1", "name": "search", "input": {"q": "a"}},
         {"type": "tool_use", "id": "toolu_2", "name": "search", "input": {"q": "b"}},
     ]
-    assert results["content"] == [
+    assert results["content"][:2] == [
         {"type": "tool_result", "tool_use_id": "toolu_1", "content": "a: found"},
         {"type": "tool_result", "tool_use_id": "toolu_2", "content": "b: found"},
     ]
@@ -231,7 +234,7 @@ def test_another_providers_record_is_ignored():
     assert body["messages"][1] == {"role": "assistant", "content": [{"type": "text", "text": "Hi."}]}
 
 
-def test_a_system_message_after_a_reply_is_sent_as_user_text():
+def test_a_system_message_after_a_reply_is_sent_as_tagged_user_text():
     history = [
         MessagePayload(role="user", content="Hello"),
         MessagePayload(role="assistant", content="Hi."),
@@ -241,7 +244,7 @@ def test_a_system_message_after_a_reply_is_sent_as_user_text():
     _url, _headers, body = _model()._request(history, stream=True)
 
     assert body["messages"][2] == {"role": "user", "content": [
-        {"type": "text", "text": "Summary so far."},
+        {"type": "text", "text": "<system-note>\nSummary so far.\n</system-note>"},
         {"type": "text", "text": "Next"},
     ]}
 
@@ -327,3 +330,52 @@ def test_models_before_adaptive_thinking_get_no_thinking_field():
 
     assert "thinking" not in body
     assert "anthropic-beta" not in headers
+
+
+def test_after_a_stopped_reply_the_next_request_repeats_the_last_one():
+    """A stopped turn leaves no reply after its notice; the next request still
+    starts with exactly what the last one sent, so the cache keeps matching."""
+    first = [
+        MessagePayload(role="system", content="Be brief."),
+        MessagePayload(role="user", content="Hello"),
+        MessagePayload(role="system", content="Round 1 of 4."),
+    ]
+    after_stop = [
+        *first,
+        MessagePayload(role="system", content="You stopped this reply."),
+        MessagePayload(role="user", content="Next"),
+        MessagePayload(role="system", content="Round 1 of 4."),
+    ]
+    _u, _h, one = _model()._request(first, stream=True)
+    _u, _h, two = _model()._request(after_stop, stream=True)
+
+    sent = one["messages"][0]["content"]
+    assert two["messages"][0]["content"][: len(sent)] == sent
+    assert [block["text"] for block in two["messages"][0]["content"][len(sent):]] == [
+        "<system-note>\nYou stopped this reply.\n</system-note>",
+        "Next",
+        "<system-note>\nRound 1 of 4.\n</system-note>",
+    ]
+
+
+def test_a_tool_use_without_provider_ids_is_a_note_too():
+    from pyllments.payloads import ToolUsePayload
+
+    tool_use = ToolUsePayload(tool_calls=[{
+        "name": "lookup", "status": "succeeded", "result": "found", "parameters": {},
+    }])
+    history = [MessagePayload(role="user", content="Hello"), tool_use]
+    _url, _headers, body = _model()._request(history, stream=True)
+
+    texts = [block["text"] for block in body["messages"][0]["content"]]
+    assert texts[0] == "Hello"
+    assert texts[1].startswith("<system-note>\n") and texts[1].endswith("\n</system-note>")
+
+
+def test_an_empty_system_message_inside_the_conversation_is_left_out():
+    history = [
+        MessagePayload(role="user", content="Hello"),
+        MessagePayload(role="system", content=""),
+    ]
+    _url, _headers, body = _model()._request(history, stream=True)
+    assert body["messages"] == [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}]

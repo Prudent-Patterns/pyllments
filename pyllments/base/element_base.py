@@ -50,6 +50,22 @@ class Element(Component):
         self.flow = None
         self.ports = Ports(containing_element=self)
 
+    def adopt(self, *children: 'Element') -> None:
+        """Elements this one is built from, wired inside it.
+
+        They join whatever Flow this element joins, so they see its active run
+        (its shape, its reply ledger, its cancellation) as their own.
+        """
+        own = self.__dict__.setdefault('_children', [])
+        for child in children:
+            own.append(child)
+            child.flow = getattr(self, 'flow', None)
+
+    @property
+    def children(self) -> tuple['Element', ...]:
+        """The elements :meth:`adopt` made part of this one."""
+        return tuple(self.__dict__.get('_children', ()))
+
     @property
     def active_run(self):
         """The live Run on this element's Flow, or None when idle or standalone."""
@@ -211,6 +227,9 @@ class Element(Component):
 
     def __setattr__(self, name, value):
         super().__setattr__(name, value)
+        if name == 'flow':
+            for child in self.__dict__.get('_children', ()):
+                child.flow = value
         # Automatically propagate the element's logger to its model
         if name == 'model' and isinstance(value, Model):
             model_logger = getattr(self, 'logger', None)
