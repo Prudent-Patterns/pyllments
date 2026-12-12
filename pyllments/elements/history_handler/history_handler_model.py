@@ -64,6 +64,15 @@ class HistoryHandlerModel(Model):
         bounds=(0, None),
         doc="Max projected tokens emitted on context_output.",
     )
+    outside_tokens = param.Integer(
+        default=0,
+        bounds=(0, None),
+        doc=(
+            "What each request sends besides this window (system prompt, context, "
+            "tool schemas), estimated. A provider's reported input counts the whole "
+            "request, so a window sized from it (the G7 anchor) subtracts this."
+        ),
+    )
     projection_tiers = param.Dict(
         default=None,
         allow_None=True,
@@ -616,7 +625,7 @@ class HistoryHandlerModel(Model):
                 tokenizer_model=self.tokenizer_model,
             )
             if mode == "anchored":
-                return size
+                return max(0, size - self.outside_tokens)
         note_tokens = self._note.raw_token_count if self._note is not None else 0
         return note_tokens + sum(tokens for _, _, tokens in projected_newest_first)
 

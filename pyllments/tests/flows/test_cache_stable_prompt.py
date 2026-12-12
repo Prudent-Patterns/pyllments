@@ -152,3 +152,13 @@ async def test_a_host_between_turns_checkpoints_before_the_window_reaches_its_li
     assert history.plan_checkpoint(0.4) is None, "within its limit"
     plan = history.plan_checkpoint(0.4, when_over=0.6)
     assert plan is not None and plan.kept_turns >= 1
+
+
+async def test_a_window_sized_from_the_providers_count_leaves_out_the_rest_of_the_request():
+    flow, _llm, tools = _flow([{"content": "Hi.", "usage": {"input_tokens": 1500, "output_tokens": 10}}])
+    await _turns(flow, tools, ["Hello?"])
+    history = flow.history.model
+    whole = history._current_window_size()
+    assert whole >= 1500, "anchored on the provider's count of the whole request"
+    history.outside_tokens = 1200
+    assert history._current_window_size() == whole - 1200

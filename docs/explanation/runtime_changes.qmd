@@ -183,5 +183,11 @@ turn settles keeps the next turn from ever reaching the plain cut.
 arrived; `request_prefix(llm.last_request)` is its `static` and `frozen`
 messages, the part of the side request that repeats it.
 
+**Measuring the window.** A reply's reported input counts the whole request,
+not only the window, so a window sized from it (the G7 anchor) was cut early by
+about the size of the system prompt, context and tool schemas. The history
+handler's new `outside_tokens` (the host's estimate of what each request sends
+besides the window) is subtracted from an anchored size.
+
 **Still in place.** The summary-candidate ports and `SummarizerElement` are
 unchanged; for a fixed-start window the checkpoint replaces them.
