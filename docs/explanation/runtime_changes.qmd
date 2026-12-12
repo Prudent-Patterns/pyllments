@@ -138,3 +138,43 @@ before the turn.
 **In history.** Images and documents stay in place until the window moves;
 from then on an earlier turn shows their text lines (the move is when earlier
 turns may change). Parts are stored in records.
+
+## 6. Checkpoints: a note in front of the window
+
+**Why.** A fixed-start window that outgrows its limit used to be cut and what
+fell out was lost. Now the host can write a note on the conversation so far
+first, and the note stands in for what the cut leaves out. The note sits after
+the system prompt and the conversation's context (the `static` and `frozen`
+bands), so those stay cached across the cut; only the note and what follows
+are new.
+
+**History handler.**
+
+| Method | When | What it does |
+|---|---|---|
+| `plan_checkpoint(fraction=0.4, force=False)` | before a turn starts | `CheckpointPlan` (new first entry, what falls out, turns kept) when the window has outgrown its limit; None while it fits |
+| `apply_checkpoint(note, plan)` | after the note is written | the note (a system message, band `note`) replaces any earlier note; the window starts at the plan; earlier entries are fixed as shown |
+| `note` | any time | the current note, or None |
+
+`get_context_payloads()` returns the note first, then the window. Records
+carry the note (`"note": true`). A turn that starts with the window still over
+its limit is cut as before (`trim_to_fraction`), with no note: the fallback
+when the host wrote none.
+
+**Anchoring.** A reply sent before the window last moved no longer anchors
+the window's size (it measured the old window); records mark the floor
+(`anchor_floor`). Without this the turn after a checkpoint would cut again.
+
+**`checkpoint_request(prefix, history, plan)`** builds the side request: the
+flow's prefix payloads, the window as last sent, and an instruction
+(`NOTE_INSTRUCTION`). Everything but the instruction repeats the last
+request, so the provider reads it from its cache.
+
+**`LLMChatElement.side_request(payloads, model=, max_tokens=, effort=)`**
+sends one request beside the conversation and returns the finished reply. It
+is not the conversation's next request (the cache check is untouched), not a
+reply of the active run, and not emitted on a port: the host reads its
+`usage` and pays for it. The same primitive writes the conversation's card.
+
+**Still in place.** The summary-candidate ports and `SummarizerElement` are
+unchanged; for a fixed-start window the checkpoint replaces them.

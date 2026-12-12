@@ -104,3 +104,44 @@ async def test_a_window_rebuilt_from_its_records_sends_the_same_request():
     flow_again, llm3, tools3 = _flow(script, context_token_limit=400)
     await _turns(flow_again, tools3, ["Is a on file?", "Thanks " + "word " * 80, "One more", "Last one"])
     assert llm2.model.requests[-1] == llm3.model.requests[-1]
+
+
+async def test_a_checkpoint_note_is_written_on_the_cached_prompt_and_replaces_the_old_turns():
+    from pyllments.elements.history_handler import checkpoint_request
+    from pyllments.payloads import MessagePayload
+
+    long = "word " * 120
+    script = [f"Answer one {long}", f"Answer two {long}", "So far: two questions answered.", "Three."]
+    flow, llm, tools = _flow(script, context_token_limit=250)
+    history = flow.history
+    await _turns(flow, tools, ["Question one?", "Question two?"])
+
+    plan = history.model.plan_checkpoint(0.4)
+    assert plan is not None and plan.dropped_entries > 0
+    prefix = [
+        MessagePayload(role="system", content="You help.", band="static"),
+        MessagePayload(role="system", content="About Alex.", band="frozen"),
+    ]
+    last_request = llm.model.requests[-1]
+    note_reply = await llm.side_request(checkpoint_request(prefix, history, plan), max_tokens=500)
+    side = llm.model.requests[-1]
+    # The side request repeats the last request and its reply, then asks.
+    assert side[: len(last_request)] == last_request
+    assert side[-1]["role"] == "user" and "note" in side[-1]["content"]
+
+    history.model.apply_checkpoint(note_reply.model.content, plan)
+    await _turns(flow, tools, ["Question three?"])
+    turn_three = llm.model.request_payloads[-1]
+    assert [p.model.band for p in turn_three[:3]] == ["static", "frozen", "note"]
+    assert turn_three[2].model.content == "So far: two questions answered."
+    assert "Question one?" not in [p.model.content for p in turn_three]
+
+    # The next turn does not cut again: the reply sent before the cut no longer anchors.
+    assert history.model.plan_checkpoint(0.4) is None
+
+    rebuilt, _llm, _tools = _flow(["x"], context_token_limit=250)
+    rebuilt.load(flow.records())
+    assert rebuilt.history.model.note.model.content == "So far: two questions answered."
+    assert [p.model.content for p in rebuilt.history.model.get_context_payloads()] == [
+        p.model.content for p in history.model.get_context_payloads()
+    ]
