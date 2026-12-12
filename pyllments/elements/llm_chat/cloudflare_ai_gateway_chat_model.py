@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from typing import Any
 
 import param
@@ -7,12 +8,34 @@ from pyllments.common.local_env import load_local_env
 
 from pyllments.elements.llm_chat.http_chat_model import (
     HttpChatModel,
+    ProviderError,
     _UNSET,
-    is_transient as _is_transient,  # noqa: F401  (kept importable here for callers)
+    provider_error,
     wrap_json as _wrap_json,
 )
 from pyllments.payloads.message import MessagePayload
 from pyllments.payloads.message.chat_completions import to_chat_completions
+
+
+_BINDING_STATUS = re.compile(r"\b([1-5]\d\d)\b")
+
+
+def binding_error(label: str, exc: BaseException) -> ProviderError:
+    """The ProviderError for a failed Workers AI binding call.
+
+    The binding rejects with a JS error whose message is all it says
+    (``AiError: 503 ...``), so its first status code is read from there.
+    """
+    if isinstance(exc, ProviderError):
+        return exc
+    text = str(exc)
+    found = _BINDING_STATUS.search(text)
+    if found is not None:
+        return provider_error(label, text, int(found.group(1)))
+    lowered = text.lower()
+    if "timed out" in lowered or "timeout" in lowered:
+        return ProviderError(f"{label}: {text}", kind="timeout")
+    return ProviderError(f"{label}: {text}", kind="bad_request")
 
 
 def _to_plain(value: Any) -> Any:
@@ -376,7 +399,10 @@ class CloudflareAIGatewayChatModel(HttpChatModel):
         model_name = self.normalize_model_name(self.model_name)
 
         async def attempt():
-            return await binding.run(model_name, inputs, {"gateway": {"id": gateway_id}})
+            try:
+                return await binding.run(model_name, inputs, {"gateway": {"id": gateway_id}})
+            except Exception as exc:
+                raise binding_error(self.error_label, exc) from exc
 
         result = await self._with_transport_retries(attempt)
         return _completion_from_binding(result)

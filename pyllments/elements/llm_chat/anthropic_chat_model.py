@@ -7,7 +7,13 @@ import param
 from pyllments.common.local_env import load_local_env
 from loguru import logger
 
-from pyllments.elements.llm_chat.http_chat_model import HttpChatModel, _UNSET, wrap_json
+from pyllments.elements.llm_chat.http_chat_model import (
+    HttpChatModel,
+    ProviderError,
+    _UNSET,
+    provider_error,
+    wrap_json,
+)
 from pyllments.payloads.message import MessagePayload
 from pyllments.payloads.message.anthropic_messages import (
     to_anthropic_messages,
@@ -115,9 +121,13 @@ def _reasoning(content: list[dict[str, Any]]) -> dict[str, Any] | None:
     return None
 
 
-def _refusal_error(stop_details: Any) -> ValueError:
+def _refusal_error(stop_details: Any) -> ProviderError:
     category = stop_details.get("category") if isinstance(stop_details, dict) else None
-    return ValueError(f"Anthropic declined the request (refusal, category {category})")
+    return ProviderError(
+        f"Anthropic declined the request (refusal, category {category})",
+        kind="refused",
+        body=stop_details,
+    )
 
 
 def _report_transformations(transformations: list[dict[str, Any]]) -> None:
@@ -256,7 +266,7 @@ class _StreamDecoder:
             self.stop_details = delta.get("stop_details") or self.stop_details
             self.usage.update({k: v for k, v in (event.get("usage") or {}).items() if v is not None})
         elif kind == "error":
-            raise ValueError(f"Anthropic stream error: {event.get('error')}")
+            raise provider_error("Anthropic request failed mid-stream", event, phase="stream")
         return None
 
     def closing_chunk(self) -> dict[str, Any]:

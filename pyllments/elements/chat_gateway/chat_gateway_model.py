@@ -207,6 +207,12 @@ class ChatGatewayModel(Model):
             return False
         return owner == self._execution_owner
 
+    def latest_turn(self) -> TurnState | None:
+        """The most recently submitted turn, open or finished; None before the first."""
+        if not self._turn_states:
+            return None
+        return self._turn_states[next(reversed(self._turn_states))]
+
     def get_turn_state(self, turn_id: str) -> TurnState | None:
         """Return runtime state for a turn, if it exists."""
         return self._turn_states.get(turn_id)

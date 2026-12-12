@@ -7,6 +7,7 @@ import asyncio
 import pytest
 
 from pyllments.elements.llm_chat import AnthropicChatModel, OpenAIChatModel
+from pyllments.elements.llm_chat.http_chat_model import ProviderError
 from pyllments.payloads.message import MessagePayload
 
 
@@ -253,7 +254,7 @@ async def test_stream_idle_timeout_fails_without_retrying(monkeypatch):
     reply = model.generate_response([MessagePayload(role="user", content="Hi")])
 
     events = []
-    with pytest.raises(TimeoutError, match="stream stalled"):
+    with pytest.raises(ProviderError, match="stream stalled"):
         async for event in reply.model.aiter_events():
             events.append(event)
 

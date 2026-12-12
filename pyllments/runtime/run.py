@@ -162,6 +162,9 @@ class RunOutcome:
     result: Any = None
     error: str | None = None
     usage: TurnUsage = field(default_factory=TurnUsage)
+    # The exception that ended the run, when one did: a ``ProviderError`` says
+    # whether output had begun (``phase``) and whether a new run could succeed.
+    cause: BaseException | None = None
 
 
 _SENTINEL = object()
@@ -169,31 +172,19 @@ _SENTINEL = object()
 
 def classify_error_reason(exc: BaseException | str) -> str:
     """Map an exception or error message to a closed RUN_REASONS code."""
-    from pyllments.elements.llm_chat.http_chat_model import ContextTooLongError
+    from pyllments.elements.llm_chat.http_chat_model import ProviderError
 
-    if isinstance(exc, ContextTooLongError):
-        return "context_too_long"
-    if isinstance(exc, TimeoutError):
-        text = str(exc).lower()
-        if "stalled" in text:
+    if isinstance(exc, ProviderError):
+        if exc.kind == "context_too_long":
+            return "context_too_long"
+        if exc.kind == "stalled":
             return "stream_stalled"
-        if "first-byte" in text or "request failed" in text:
-            return "provider_error"
+        return "provider_error"
+    if isinstance(exc, TimeoutError):
         return "deadline_exceeded"
     text = str(exc).lower()
     if "tool_round_budget_exhausted" in text:
         return "tool_rounds_exhausted"
-    if "context_too_long" in text or "context_length_exceeded" in text or "prompt is too long" in text:
-        return "context_too_long"
-    if "stream stalled" in text:
-        return "stream_stalled"
-    if (
-        "anthropic request failed" in text
-        or "openai request failed" in text
-        or "chat request failed" in text
-        or "provider_error" in text
-    ):
-        return "provider_error"
     return "execution_error"
 
 
@@ -262,6 +253,15 @@ class Run:
     @property
     def outcome(self) -> RunOutcome | None:
         return self._outcome
+
+    @property
+    def replies(self) -> tuple[Any, ...]:
+        """The provider replies of this run, one per round begun, in order."""
+        return tuple(self._replies)
+
+    def tool_lines(self) -> dict[int, tuple[UsageLine, ...]]:
+        """Billable non-model usage (paid tools) attached to each round, by round index."""
+        return {index: tuple(lines) for index, lines in self._extra_lines.items()}
 
     def add_cancel_hook(self, hook: Callable[[str], Awaitable[None] | None]) -> None:
         """Register a cooperative stop callback invoked on ``run.cancel()``."""
@@ -443,7 +443,8 @@ class Run:
             return self._outcome
         resolved_reason = reason or classify_error_reason(error)
         message = str(error) or resolved_reason
-        return self._finalize(status="error", reason=resolved_reason, error=message)
+        cause = error if isinstance(error, BaseException) else None
+        return self._finalize(status="error", reason=resolved_reason, error=message, cause=cause)
 
     async def _abort_for_error(self, error: BaseException | str, *, reason: str) -> RunOutcome:
         """Stop in-flight work cooperatively, then seal the run as ``error``."""
@@ -515,6 +516,7 @@ class Run:
         reason: str,
         result: Any = None,
         error: str | None = None,
+        cause: BaseException | None = None,
         exclude: set[asyncio.Task[Any]] | None = None,
     ) -> RunOutcome:
         if self._outcome is not None:
@@ -537,6 +539,7 @@ class Run:
             result=result,
             error=error,
             usage=usage,
+            cause=cause,
         )
         self._outcome = outcome
         self.flow._on_run_finished(self)

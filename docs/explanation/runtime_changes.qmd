@@ -1,0 +1,47 @@
+---
+title: "Runtime changes: failures, cache-stable context, parts, compaction"
+---
+
+Change notes for the `fortify-runtime` branch (December 2026). Each note says
+what a payload, port or element now means, when it fires, and what a flow
+author can now rely on. The aim: the prompt a flow sends only ever grows at
+its end between checkpoints, so every provider's prefix cache keeps matching,
+and every failure says what it was.
+
+## 1. Provider failures are typed
+
+**What changed.** Every backend raises `ProviderError` (in
+`elements/llm_chat/http_chat_model.py`) when a provider call fails:
+
+| Field | Meaning |
+|---|---|
+| `kind` | `rate_limited`, `overloaded`, `server`, `timeout`, `network`, `bad_request`, `auth`, `context_too_long`, `refused`, `stalled` |
+| `phase` | `request`: failed before the first chunk, nothing downstream saw output. `stream`: after output began |
+| `retryable` | the same request could succeed if sent again (busy, dropped, timed out; never a bad request) |
+| `status`, `body` | the HTTP status and the provider's error body, when there was one |
+
+The kind comes from the HTTP status and the error type the provider's body
+names, never from searching the message text: a 400 whose message mentions
+"429" stays a bad request. The Workers AI binding only gives text, so
+`binding_error` reads the first status code in it. `ContextTooLongError` is a
+`ProviderError` (and still a `ValueError`).
+
+**Retry rule.** The transport retries a `retryable` failure in phase
+`request` (`transport_retries`, doubling backoff). A `stream` failure is
+never retried inside the run: output already reached readers. A new run is
+the retry.
+
+**Run outcome.** `RunOutcome.cause` holds the exception that ended the run.
+`run_reason` follows the type: `context_too_long`, `stream_stalled`,
+`provider_error`; a plain `TimeoutError` is `deadline_exceeded`. The flow
+passes the turn's raw exception to `run.fail`, not its message.
+
+**Mock.** A script step `{"error": str, "kind"?: str, "after"?: str}` raises
+a `ProviderError` of that kind, before output or after the words in `after`.
+`MockChatModel.request_payloads` records the payloads of every request.
+
+## 2. Public run interface
+
+`Run.replies` (the provider replies, one per round begun) and
+`Run.tool_lines()` (billable tool usage by round) replace reads of private
+fields. `ChatGatewayModel.latest_turn()` returns the newest turn's state.

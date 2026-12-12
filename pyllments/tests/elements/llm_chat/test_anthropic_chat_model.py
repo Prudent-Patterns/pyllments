@@ -2,6 +2,8 @@ import json
 
 import pytest
 
+from pyllments.elements.llm_chat.http_chat_model import ProviderError
+
 from pyllments.elements.llm_chat import AnthropicChatModel
 from pyllments.payloads.message import MessagePayload
 
@@ -252,8 +254,9 @@ async def test_a_refusal_ends_the_stream_with_an_error(monkeypatch):
     _recording_post(monkeypatch, [events])
     reply = _model().generate_response([MessagePayload(role="user", content="Hi")])
 
-    with pytest.raises(ValueError, match="refusal, category bio"):
+    with pytest.raises(ProviderError, match="refusal, category bio") as caught:
         await reply.model.aget_message()
+    assert caught.value.kind == "refused" and not caught.value.retryable
 
 
 @pytest.mark.asyncio

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from pyllments.elements.chat_gateway import ChatGatewayElement
+from pyllments.elements.llm_chat.http_chat_model import ProviderError, provider_error
 from pyllments.elements.context_builder import ContextBuilderElement
 from pyllments.elements.history_handler import HistoryHandlerElement
 from pyllments.elements.llm_chat import LLMChatElement
@@ -155,7 +156,7 @@ async def test_atomic_structured_flow_and_immediate_provider_error():
     # Now fail the provider coroutine: the run must end immediately, not hang for 120s.
     def failing_response(_messages):
         async def boom():
-            raise ValueError("Anthropic request failed (503): overloaded")
+            raise provider_error("Anthropic request failed", "overloaded", 503)
 
         return MessagePayload(role="assistant", mode="atomic", message_coroutine=boom())
 
@@ -168,6 +169,8 @@ async def test_atomic_structured_flow_and_immediate_provider_error():
     assert outcome_err.status == "error"
     assert outcome_err.reason == "provider_error"
     assert "503" in (outcome_err.error or "")
+    assert isinstance(outcome_err.cause, ProviderError)
+    assert outcome_err.cause.kind == "overloaded"
 
 
 @pytest.mark.asyncio
