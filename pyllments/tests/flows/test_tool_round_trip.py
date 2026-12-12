@@ -38,7 +38,6 @@ async def test_second_request_pairs_the_call_with_its_result():
     )
     history = HistoryHandlerElement(
         context_token_limit=8000,
-        summary_token_threshold=0,
         projection_tiers={0: {}},
         tokenizer_model="gpt-4o",
     )

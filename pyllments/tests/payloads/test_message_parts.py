@@ -78,7 +78,7 @@ async def test_the_llm_element_resolves_refs_for_each_request_and_keeps_the_ledg
 
 def test_images_stay_until_the_window_moves_then_their_line_stands_in():
     history = HistoryHandlerModel(
-        context_token_limit=500, trim_to_fraction=0.9, summary_token_threshold=0, projection_tiers={0: {}},
+        context_token_limit=500, trim_to_fraction=0.9, projection_tiers={0: {}},
     )
     history.load_entries([MessagePayload(role="user", content="old question"),
                           MessagePayload(role="assistant", content="old " * 300)])

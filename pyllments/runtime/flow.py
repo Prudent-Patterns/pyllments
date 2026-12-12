@@ -66,7 +66,7 @@ class Flow:
             if isinstance(candidate, Element) and id(candidate) not in seen:
                 seen.add(id(candidate))
                 self.elements.append(candidate)
-                candidate.flow = self
+                candidate.flow = self  # and the elements it adopted
         if isinstance(entry, Element) and id(entry) not in seen:
             seen.add(id(entry))
             self.elements.append(entry)
@@ -141,6 +141,7 @@ class Flow:
         resume_count: int = 0,
         cancel_running: bool = False,
         cancel_reason: str = "superseded",
+        driver: Callable[[Run, Any], Awaitable[Any]] | None = None,
     ) -> Run:
         """Start a new run, optionally cancelling and settling any running run first."""
         while cancel_running and self.run is not None:
@@ -152,6 +153,7 @@ class Flow:
             run_id=run_id,
             resume=resume,
             resume_count=resume_count,
+            driver=driver,
         )
 
     def start(
@@ -163,8 +165,15 @@ class Flow:
         run_id: str | None = None,
         resume: list[dict[str, Any]] | None = None,
         resume_count: int = 0,
+        driver: Callable[[Run, Any], Awaitable[Any]] | None = None,
     ) -> Run:
         """Claim this flow synchronously and start a disposable :class:`Run`.
+
+        ``driver`` runs this one run instead of the flow's gateway or entry: work
+        on the flow between turns, such as ``history.checkpoint()``. Its elements
+        see the run as their own (its shape, its replies, its cancellation), and
+        the run ends with what ``driver(run, input_value)`` returns unless it
+        ended the run itself.
 
         Raises :class:`RunBusyError` if another run is currently active.
         """
@@ -195,7 +204,9 @@ class Flow:
             )
             return run
 
-        if self.gateway is not None and self.entry is None:
+        if driver is not None:
+            run.spawn(self._drive_task(run, driver, input_value), name=f"flow-task-{run.run_id}")
+        elif self.gateway is not None and self.entry is None:
             run.spawn(self._drive_gateway(run, input_value), name=f"flow-gateway-{run.run_id}")
         elif callable(self.entry):
             run.spawn(self._drive_callable(run, self.entry, input_value), name=f"flow-entry-{run.run_id}")
@@ -222,6 +233,24 @@ class Flow:
             raise
         except Exception as exc:
             run.fail(exc)
+
+    async def _drive_task(
+        self,
+        run: Run,
+        driver: Callable[[Run, Any], Awaitable[Any]],
+        input_value: Any,
+    ) -> None:
+        try:
+            result = driver(run, input_value)
+            if asyncio.iscoroutine(result):
+                result = await result
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            run.fail(exc)
+            return
+        if not run.is_done and not run.is_cancelling:
+            run.complete(result=result)
 
     async def _drive_pipe(self, run: Run, pipe: PipeElement, input_value: Any) -> None:
         try:

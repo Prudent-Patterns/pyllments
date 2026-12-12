@@ -1,10 +1,9 @@
-from typing import Any, Optional, get_origin, get_args
+from typing import Any, Optional, Union, get_origin, get_args
 
 from pyllments.payloads.chunk import ChunkPayload
 from pyllments.payloads.message import MessagePayload
 from pyllments.payloads.structured import StructuredPayload
 from pyllments.payloads.tool_use import ToolUsePayload
-from pyllments.payloads.structured.summary_contract import SUMMARY_ARTIFACT_TYPE, summary_artifact_content
 
 
 def chunk2message(payload, role='user'):
@@ -100,17 +99,25 @@ def tool_use_list2message(payload, role=None):
         messages.extend(tool_use2message(item, role))
     return messages
 
+def payload_list2message(payload, role=None):
+    """
+    Converts a list of messages and tool uses (a history window) into the
+    messages a model reads, in order: each as its own converter would.
+    """
+    messages = []
+    for item in payload:
+        if isinstance(item, ToolUsePayload):
+            messages.extend(tool_use2message(item, role))
+        else:
+            messages.append(message2message(item, role))
+    return messages
+
 def structured2message(payload, role='system'):
     """
-    Converts a StructuredPayload into a MessagePayload for LLM context.
-
-    Summary artifacts use a dedicated prefix; other structured data is stringified.
+    Converts a StructuredPayload into a MessagePayload for LLM context: its data
+    as text.
     """
-    data = payload.model.data or {}
-    if data.get("type") == SUMMARY_ARTIFACT_TYPE:
-        prefix = "Conversation summary:\n"
-        return MessagePayload(content=prefix + summary_artifact_content(payload), role=role)
-    return MessagePayload(content=str(data), role=role)
+    return MessagePayload(content=str(payload.model.data or {}), role=role)
 
 
 def schema2message(payload, role='system'):
@@ -129,6 +136,7 @@ payload_message_mapping = {
     list[MessagePayload]: message_list2message,
     ToolUsePayload: tool_use2message,
     list[ToolUsePayload]: tool_use_list2message,
+    list[Union[MessagePayload, ToolUsePayload]]: payload_list2message,
     StructuredPayload: structured2message,
 }
 
@@ -173,6 +181,8 @@ def to_message_payload(payload, payload_message_mapping=payload_message_mapping,
         item_types = {type(item) for item in payload}
         if len(item_types) == 1:
             payload_type = list[next(iter(item_types))]
+        elif item_types <= {MessagePayload, ToolUsePayload}:
+            payload_type = list[Union[MessagePayload, ToolUsePayload]]
     try:
         conversion_function = payload_message_mapping[payload_type]
     except KeyError:
@@ -182,7 +192,9 @@ def to_message_payload(payload, payload_message_mapping=payload_message_mapping,
         else:
             raise ValueError(f"No message payload mapping found for {payload_type}")
     # Non-message payloads use conversion defaults when role is None (e.g. tools -> system).
-    if role is None and payload_type not in (MessagePayload, list[MessagePayload]):
+    if role is None and payload_type not in (
+        MessagePayload, list[MessagePayload], list[Union[MessagePayload, ToolUsePayload]],
+    ):
         return conversion_function(payload)
     return conversion_function(payload, role)
     

@@ -13,10 +13,6 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union
 
 from pyllments.common.tokenizers import get_token_len
 from pyllments.payloads import MessagePayload, StructuredPayload, ToolUsePayload
-from pyllments.payloads.structured.summary_contract import (
-    SUMMARY_ARTIFACT_TYPE,
-    summary_artifact_content,
-)
 
 # Payload -> projected payload
 Projector = Callable[[Any, "ProjectionContext"], Any]
@@ -34,7 +30,6 @@ class HistoryEntry:
     raw_token_count: int
     timestamp: float
     entry_id: str = ""
-    summarized: bool = False
     metadata: dict = field(default_factory=dict)
     # The turn it arrived in; a user message starts the next one.
     turn: int = 0
@@ -161,10 +156,7 @@ def _estimate_payload_tokens(payload: Any, tokenizer_model: str = "gpt-4o") -> i
         text = "\n".join(message.model.content or "" for message in payload.to_messages())
         return get_token_len(text, tokenizer_model)
     if isinstance(payload, StructuredPayload):
-        data = payload.model.data or {}
-        if data.get("type") == SUMMARY_ARTIFACT_TYPE:
-            return get_token_len(summary_artifact_content(payload), tokenizer_model)
-        return get_token_len(str(data), tokenizer_model)
+        return get_token_len(str(payload.model.data or {}), tokenizer_model)
     content = getattr(getattr(payload, "model", None), "content", None)
     if isinstance(content, str):
         return get_token_len(content, tokenizer_model)
@@ -338,7 +330,6 @@ def repair_tool_pairs(
                         raw_token_count=max(1, payload_token_count(trimmed, tokenizer_model)),
                         timestamp=entry.timestamp,
                         entry_id=entry.entry_id,
-                        summarized=entry.summarized,
                         metadata=dict(entry.metadata),
                     )
                 )

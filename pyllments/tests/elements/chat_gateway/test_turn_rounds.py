@@ -40,7 +40,7 @@ def _graph(
     tools = ToolUseElement(name="tools", functions=[lookup], prefix_names=False)
     llm = LLMChatElement(backend="mock", output_mode=output_mode, script=script)
     history = HistoryHandlerElement(
-        context_token_limit=8000, summary_token_threshold=0,
+        context_token_limit=8000,
         projection_tiers={0: {}}, tokenizer_model="gpt-4o",
     )
     gateway = ChatGatewayElement(

@@ -1,13 +1,15 @@
 from __future__ import annotations
 
-from typing import Any, List, TYPE_CHECKING, Union
+import asyncio
+from typing import List, TYPE_CHECKING, Union
 
 import param
 
 from pyllments.base.component_base import Component
 from pyllments.base.element_base import Element
-from pyllments.payloads import MessagePayload, StructuredPayload, ToolUsePayload
+from pyllments.payloads import MessagePayload, ToolUsePayload
 
+from .checkpoint import CheckpointPlan, StaleCheckpoint
 from .history_handler_model import HistoryHandlerModel
 
 if TYPE_CHECKING:
@@ -27,7 +29,7 @@ class UnfinishedPayloadError(ValueError):
 
 class HistoryHandlerElement(Element):
     """
-    Canonical timeline manager: raw ledger, tiered projection, summarization candidates.
+    Canonical timeline manager: raw ledger, tiered projection, checkpoints.
 
     A user message starts a turn. With ``trim_to_fraction`` set, the window's
     first entry stays put and the window only grows at its end, across turns, so
@@ -37,14 +39,19 @@ class HistoryHandlerElement(Element):
     earlier entry still shown is fixed as the model will see it until the next
     move (its projection tier, without reasoning). Records carry that state.
 
+    A checkpoint moves it with a note in front: :meth:`checkpoint` sends the
+    window on ``checkpoint_output`` to whatever writes notes (a
+    SummarizerElement), and the note that comes back on ``note_input`` goes in
+    front of the window as the cut is made, both at once.
+
     Ports
     -----
     payload_input : ingest without emission
-    payload_emit_input : ingest and emit context + summary candidates
+    payload_emit_input : ingest and emit context
     payload_pre_emit_input : emit current context, then ingest the triggering payload
-    summary_input : summarizer artifacts (e.g. StructuredPayload)
+    note_input : MessagePayload, the note a checkpoint asked for
     context_output : projected payload list for ContextBuilderElement
-    summary_candidate_output : StructuredPayload summary_request for SummarizerElement
+    checkpoint_output : list of payloads, the window a checkpoint needs a note on
     """
 
     show_tool_uses = param.Boolean(
@@ -62,9 +69,10 @@ class HistoryHandlerElement(Element):
         self._payload_input_setup()
         self._payload_emit_input_setup()
         self._payload_pre_emit_input_setup()
-        self._summary_input_setup()
+        self._note_input_setup()
         self._context_output_setup()
-        self._summary_candidate_output_setup()
+        self._checkpoint_output_setup()
+        self._pending_checkpoint: tuple[CheckpointPlan, asyncio.Future] | None = None
 
     def _shape_history_tokens(self) -> int | None:
         run = self.active_run
@@ -114,12 +122,6 @@ class HistoryHandlerElement(Element):
         context = self.model.get_context_payloads()
         await self.ports.output["context_output"].stage_emit(context=context)
 
-        request = self.model.get_summary_request()
-        if request is not None:
-            await self.ports.output["summary_candidate_output"].stage_emit(
-                context=request
-            )
-
     async def _ingest_payloads(self, payload: PayloadInput) -> List[Any]:
         """Normalize and load supported payloads into the ledger."""
         items = await self._normalize_payloads(payload)
@@ -153,13 +155,66 @@ class HistoryHandlerElement(Element):
             unpack_payload_callback=unpack,
         )
 
-    def _summary_input_setup(self):
-        async def unpack(payload: Any):
-            if hasattr(payload, "model") and hasattr(payload.model, "await_ready"):
-                await payload.model.await_ready()
-            self.model.accept_summary_artifact(payload)
+    async def checkpoint(
+        self, fraction: float = 0.4, *, when_over: float = 1.0, force: bool = False
+    ) -> bool:
+        """Cut the window to ``fraction`` of its limit with a note on all before it.
 
-        self.ports.add_input(name="summary_input", unpack_payload_callback=unpack)
+        Plans the cut (:meth:`HistoryHandlerModel.plan_checkpoint`; nothing to
+        do while the window is within ``when_over`` of its limit, unless
+        ``force``), sends the window as the model reads it on
+        ``checkpoint_output``, and waits for the note on ``note_input``, which
+        goes in as the cut is made. Returns whether a note went in.
+
+        Raises :class:`StaleCheckpoint` when the history changed before the
+        note came back (nothing changes), and whatever writing the note raised.
+        Run it on the flow, between turns (``flow.start(driver=...)``), so the
+        note's request is metered and a new turn cancels it.
+        """
+        if self._pending_checkpoint is not None:
+            raise RuntimeError("A checkpoint is already waiting for its note")
+        await self._ensure_store_ready()
+        plan = self.model.plan_checkpoint(fraction, when_over=when_over, force=force)
+        if plan is None:
+            return False
+        if not self.ports.output["checkpoint_output"].input_ports:
+            raise RuntimeError("checkpoint_output is not wired to anything that writes notes")
+        future = asyncio.get_running_loop().create_future()
+        self._pending_checkpoint = (plan, future)
+        try:
+            await self.ports.output["checkpoint_output"].stage_emit(
+                context=self.model.get_context_payloads()
+            )
+            await future
+        finally:
+            self._pending_checkpoint = None
+            if future.done() and not future.cancelled():
+                future.exception()  # raised on its own path already
+        return True
+
+    def _note_input_setup(self):
+        async def unpack(payload: MessagePayload):
+            pending = self._pending_checkpoint
+            if pending is None:
+                raise StaleCheckpoint("A note arrived with no checkpoint waiting for it")
+            plan, future = pending
+            try:
+                text = await payload.model.aget_message()
+                if not (text or "").strip():
+                    raise ValueError("The checkpoint note is empty")
+                self.model.apply_checkpoint(text, plan)
+            except Exception as exc:
+                if not future.done():
+                    future.set_exception(exc)
+                raise
+            if not future.done():
+                future.set_result(None)
+
+        self.ports.add_input(
+            name="note_input",
+            unpack_payload_callback=unpack,
+            payload_type=MessagePayload,
+        )
 
     def _context_output_setup(self):
         async def pack(context: list) -> list:
@@ -170,12 +225,14 @@ class HistoryHandlerElement(Element):
             pack_payload_callback=pack,
         )
 
-    def _summary_candidate_output_setup(self):
-        async def pack(request: StructuredPayload) -> StructuredPayload:
-            return request
+    def _checkpoint_output_setup(self):
+        async def pack(
+            context: List[Union[MessagePayload, ToolUsePayload]],
+        ) -> List[Union[MessagePayload, ToolUsePayload]]:
+            return context
 
         self.ports.add_output(
-            name="summary_candidate_output",
+            name="checkpoint_output",
             pack_payload_callback=pack,
         )
 

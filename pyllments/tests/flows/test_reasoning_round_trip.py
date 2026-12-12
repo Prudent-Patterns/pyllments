@@ -71,7 +71,6 @@ async def test_the_second_request_sends_round_one_back_as_anthropic_returned_it(
     llm = LLMChatElement(backend="anthropic", api_key="sk-ant-test", generate_content_on_emit=True)
     history = HistoryHandlerElement(
         context_token_limit=8000,
-        summary_token_threshold=0,
         projection_tiers={0: {}},
         tokenizer_model="gpt-4o",
     )
@@ -163,7 +162,7 @@ async def test_through_the_gateway_each_request_only_appends(monkeypatch):
     tools = ToolUseElement(name="tools", functions=[lookup], prefix_names=False)
     llm = LLMChatElement(backend="anthropic", api_key="sk-ant-test")
     history = HistoryHandlerElement(
-        context_token_limit=8000, summary_token_threshold=0,
+        context_token_limit=8000,
         projection_tiers={0: {}}, tokenizer_model="gpt-4o",
     )
     gateway = ChatGatewayElement(turn_notice_template="Round {{ round }}.")

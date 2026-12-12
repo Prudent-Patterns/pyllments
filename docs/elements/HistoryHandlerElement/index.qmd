@@ -1,28 +1,24 @@
 ---
 title: "HistoryHandlerElement"
 lightbox: true
-description: "Maintains raw history, emits projected context, and coordinates summarization"
+description: "Maintains raw history, emits projected context, and cuts the window behind a checkpoint note"
 ---
 
 `HistoryHandlerElement` manages the conversation ledger used by downstream chat
-flows. It stores raw `MessagePayload`, `ToolUsePayload`, and accepted
-summary artifacts, then emits projected context for elements such as
-`ContextBuilderElement` and `LLMChatElement`.
+flows. It stores raw `MessagePayload` and `ToolUsePayload` entries, then emits
+projected context for elements such as `ContextBuilderElement` and
+`LLMChatElement`.
 
 The element separates three concerns:
 
 - Raw history retention, capped by `history_token_limit`.
 - Context projection, capped by `context_token_limit`.
-- Summarization coordination, driven by `summary_token_threshold`.
+- Checkpoints: a note on everything before the window, in front of a cut window.
 
-It does not call an LLM itself. When older unsummarized entries cross the summary
-threshold, it emits a structured summary request (`StructuredPayload` with
-`type: summary_request`) for a `SummarizerElement` and later accepts a structured
-summary artifact (`type: summary`).
-
-The summarization loop intentionally uses `StructuredPayload` rather than
-dedicated summary payload classes. The summary-specific meaning lives in the
-`data["type"]` contract and `source_entry_ids`.
+It does not call an LLM itself. `await history.checkpoint()` sends the window on
+`checkpoint_output` to whatever writes notes (a
+[SummarizerElement](../SummarizerElement/index.qmd)) and applies the note that
+comes back on `note_input` together with the cut.
 
 ## Turns and lifetimes
 
@@ -44,8 +40,6 @@ A user message starts a turn, which is also how Anthropic and OpenAI count turns
 <span class="tab">The max number of projected tokens to emit on `context_output`.</span>
 `trim_to_fraction: float = None`<br>
 <span class="tab">When set, the window's first message stays fixed and moves only when a user message starts a turn and the window has outgrown `context_token_limit`; then it is cut to this fraction of the limit, opening on a user message. Within a turn the window only grows, so a provider's prompt cache and the turn's reasoning stay valid. Unset, the window slides forward one message at a time.</span>
-`summary_token_threshold: int = 8000`<br>
-<span class="tab">Raw-token distance from the newest entry at which unsummarized entries become eligible for summarization. Set to `0` to disable summary candidates.</span>
 `projection_tiers: dict = None`<br>
 <span class="tab">Optional tier configuration for projecting older entries before emitting context.</span>
 `tokenizer_model: str = 'gpt-4o'`<br>
@@ -55,9 +49,10 @@ A user message starts a turn, which is also how Anthropic and OpenAI count turns
 
 | Port Name                 | Payload Type                                                 | Behavior                                                                      |
 |---------------------------|--------------------------------------------------------------|-------------------------------------------------------------------------------|
-| `payload_emit_input` | `MessagePayload`, `ToolUsePayload`, or lists of those payloads | Loads supported payloads into history, then emits projected context and any summary request. |
-| `payload_input` | `MessagePayload`, `ToolUsePayload`, or lists of those payloads | Loads supported payloads into history without emitting context or summary requests. |
-| `summary_input` | `StructuredPayload` (`type: summary`) or other payload with a model | Accepts a summary artifact, appends it to history, and marks `data["source_entry_ids"]` when present on structured summaries. |
+| `payload_emit_input` | `MessagePayload`, `ToolUsePayload`, or lists of those payloads | Loads supported payloads into history, then emits projected context. |
+| `payload_input` | `MessagePayload`, `ToolUsePayload`, or lists of those payloads | Loads supported payloads into history without emitting context. |
+| `payload_pre_emit_input` | `MessagePayload`, `ToolUsePayload`, or lists of those payloads | Emits the current context, then loads the payload. |
+| `note_input` | `MessagePayload` | The note a `checkpoint()` asked for. It goes in front of the window as the cut is made; a note with no checkpoint waiting is refused. |
 
 : {.hover}
 
@@ -65,34 +60,26 @@ A user message starts a turn, which is also how Anthropic and OpenAI count turns
 
 | Port Name               | Payload Type            | Behavior                                                      |
 |-------------------------|-------------------------|---------------------------------------------------------------|
-| `context_output` | `list` | Emits the current projected context payloads in chronological order. |
-| `summary_candidate_output` | `StructuredPayload` (`type: summary_request`) | Emits raw unsummarized history spans that are eligible for summarization. |
+| `context_output` | `list` | Emits the current projected context payloads in chronological order, the checkpoint note first. |
+| `checkpoint_output` | list of `MessagePayload` / `ToolUsePayload` | Emits the window as the model reads it, once per `checkpoint()` that has a cut to make. |
 
 : {.hover}
 
-## Summarization Flow
+## Checkpoints
 
-The history handler only selects candidates and records returned summaries. The
-LLM call belongs in a connected `SummarizerElement`:
+`await history.checkpoint(fraction=0.4, when_over=1.0, force=False)` plans a cut
+to `fraction` of `context_token_limit` (nothing while the window is within
+`when_over` of its limit), sends the window on `checkpoint_output`, waits for
+the note on `note_input`, and applies both at once. It returns whether a note
+went in, and raises `StaleCheckpoint` if the history changed before the note
+came back. Run it on the flow between turns, as a run of its own:
 
 ```python
-history_handler_el.ports.summary_candidate_output > summarizer_el.ports.summary_request_emit_input
-summarizer_el.ports.summary_output > history_handler_el.ports.summary_input
+run = flow.start(None, shape=RunShape(max_tokens=800),
+                 driver=lambda run, _: history.checkpoint(0.4, when_over=0.8))
 ```
 
-The structured summary request contains `source_payloads`, `source_entry_ids`,
-and optional `instructions`. See [Structured Summary Contract](../../explanation/StructuredSummary.qmd)
-for the request/artifact data shapes and helper builders.
-
-When a structured summary artifact (`type: summary`) returns on `summary_input`,
-the model appends it to the ledger and marks exactly `data["source_entry_ids"]` as
-summarized. Those entries will not be selected again as summary candidates.
-
-:::: {.callout-note}
-Summarized entries are still part of the raw ledger until normal token-limit
-eviction. The summary marker prevents repeated summarization; context projection
-still decides what gets emitted on `context_output`.
-::::
+See [SummarizerElement](../SummarizerElement/index.qmd) for the wiring.
 
 ## Typical Chat Wiring
 

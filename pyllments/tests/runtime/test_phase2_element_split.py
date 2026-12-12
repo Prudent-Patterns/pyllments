@@ -44,7 +44,6 @@ def _build_chat_flow(
         history_token_limit=history_token_limit,
         context_token_limit=context_token_limit,
         trim_to_fraction=trim_to_fraction,
-        summary_token_threshold=0,
         projection_tiers={0: {}},
     )
     llm = LLMChatElement(
@@ -387,7 +386,6 @@ def test_g7_history_window_cut_uses_anchored_provider_usage():
     model = HistoryHandlerModel(
         context_token_limit=500,
         trim_to_fraction=0.5,
-        summary_token_threshold=0,
         projection_tiers={0: {}},
     )
     # Turn 1 has tiny text, but provider reported 480 input + 40 output = 520 tokens (e.g. huge system prompt).

@@ -1,64 +1,64 @@
-"""Tests for SummarizerElement with a stubbed LLM backend."""
-
-from unittest.mock import MagicMock
+"""SummarizerElement: messages in, one summary out, on the opening of a request it was given."""
 
 import pytest
 
-from pyllments.elements.summarizer import SummarizerElement
-from pyllments.elements.summarizer.summarizer_model import SummarizerModel
-from pyllments.payloads import MessagePayload, StructuredPayload
-from pyllments.payloads.structured.summary_contract import (
-    build_summary_request,
-    is_summary_artifact,
-)
+from pyllments.elements.llm_chat import LLMChatElement
+from pyllments.elements.pipe import PipeElement
+from pyllments.elements.summarizer import NOTE_INSTRUCTION, SummarizerElement
+from pyllments.payloads import MessagePayload
 
 
-@pytest.mark.asyncio
-async def test_summarizer_emits_structured_summary(monkeypatch):
-    emitted = []
+def _wired(summarizer):
+    messages, prefix, out = PipeElement(), PipeElement(), PipeElement()
+    messages.ports.pipe_output > summarizer.ports.messages_emit_input
+    prefix.ports.pipe_output > summarizer.ports.prefix_input
+    summarizer.ports.summary_output > out.ports.pipe_input
+    return messages, prefix, out
 
-    async def fake_stage_emit(self, **kwargs):
-        emitted.append(kwargs.get("context"))
 
+def _conversation():
+    return [
+        MessagePayload(role="user", content="Is prednisone on my list?"),
+        MessagePayload(role="assistant", content="Yes, 5 mg daily."),
+    ]
+
+
+async def test_it_summarizes_the_messages_it_is_sent_with_the_instruction_last():
+    summarizer = SummarizerElement(backend="mock", output_mode="atomic", script=["Prednisone 5 mg."])
+    messages, _prefix, out = _wired(summarizer)
+
+    await messages.async_send_payload(_conversation())
+
+    [request] = summarizer.llm.model.requests
+    assert [m["content"] for m in request] == [
+        "Is prednisone on my list?", "Yes, 5 mg daily.", NOTE_INSTRUCTION,
+    ]
+    assert request[-1]["role"] == "user"
+    [summary] = out.received_payloads
+    assert summary.model.content == "Prednisone 5 mg."
+
+
+async def test_it_repeats_only_the_fixed_opening_of_the_request_it_was_given():
     summarizer = SummarizerElement(
-        backend="openrouter",
-        model_name="openai/gpt-4o-mini",
-        api_key="test-key",
+        backend="mock", output_mode="atomic", script=["Note."], instruction="Sum it up."
     )
-    response_payload = MessagePayload(
-        role="assistant",
-        content="Short summary.",
-        mode="atomic",
-    )
-    summarizer.chat_model.generate_response = MagicMock(return_value=response_payload)
-    monkeypatch.setattr(
-        type(summarizer.ports.output["summary_output"]),
-        "stage_emit",
-        fake_stage_emit,
-    )
+    messages, prefix, _out = _wired(summarizer)
+    await prefix.async_send_payload([
+        MessagePayload(role="system", content="You help.", band="static"),
+        MessagePayload(role="system", content="About Alex.", band="frozen"),
+        MessagePayload(role="user", content="Hi"),
+    ])
 
-    request = build_summary_request(
-        source_payloads=[MessagePayload(role="user", content="Long chat " * 30)],
-        source_entry_ids=["entry-a", "entry-b"],
-    )
-    await summarizer._summarize_and_emit(
-        summarizer.model.build_messages_from_request(request),
-        list(request.model.data["source_entry_ids"]),
-    )
+    await messages.async_send_payload(_conversation())
 
-    assert len(emitted) == 1
-    summary = emitted[0]
-    assert isinstance(summary, StructuredPayload)
-    assert is_summary_artifact(summary)
-    assert summary.model.data["content"] == "Short summary."
-    assert summary.model.data["source_entry_ids"] == ["entry-a", "entry-b"]
+    [request] = summarizer.llm.model.requests
+    assert [m["content"] for m in request] == [
+        "You help.", "About Alex.", "Is prednisone on my list?", "Yes, 5 mg daily.", "Sum it up.",
+    ]
 
 
-def test_summarizer_model_builds_system_and_user_messages():
-    model = SummarizerModel()
-    messages = model.build_messages_from_sources(
-        [MessagePayload(role="user", content="hello")]
-    )
-    assert messages[0].model.role == "system"
-    assert messages[-1].model.role == "user"
-    assert any(m.model.content == "hello" for m in messages)
+def test_it_takes_a_model_or_its_settings_not_both():
+    llm = LLMChatElement(backend="mock")
+    assert SummarizerElement(llm=llm).llm is llm
+    with pytest.raises(TypeError):
+        SummarizerElement(llm=llm, backend="mock")
