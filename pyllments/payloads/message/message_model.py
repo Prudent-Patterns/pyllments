@@ -120,13 +120,27 @@ class MessageModel(Model):
     )
 
     lifetime = param.Selector(
-        objects=["durable", "turn"],
+        objects=["durable", "window"],
         default="durable",
         doc=(
-            "How long the model should see this message. 'durable' is history. 'turn' "
-            "lasts until the next user message starts a new turn, such as the gateway's "
-            "notice: it stays in place while the turn runs, so each request only appends, "
-            "and is never stored."
+            "How long the model should see this message. 'durable' is history. 'window' "
+            "stays where it arrived until the context window next moves (a checkpoint), "
+            "then leaves, such as the gateway's notice: requests between checkpoints only "
+            "append, so every provider's prompt cache keeps matching. It is exported with "
+            "the window's records, so a rebuilt window sends the same bytes."
+        ),
+    )
+
+    band = param.Selector(
+        objects=["static", "frozen", "note", "history"],
+        default="history",
+        doc=(
+            "Where this message sits in a prompt laid out by how often each part "
+            "changes, rarest first: 'static' is the same for every conversation (the "
+            "system prompt); 'frozen' is fixed when a conversation opens (its context); "
+            "'note' changes only at a checkpoint (the summary of what came before); "
+            "'history' only grows at its end. Backends mark the end of each of the first "
+            "three for their prompt cache."
         ),
     )
 
@@ -145,9 +159,9 @@ class MessageModel(Model):
         default=None,
         allow_None=True,
         doc=(
-            "Optional per-request LLM options carried with this message (e.g. "
-            "{'tool_choice': 'none'} on a last-round turn notice) so options travel "
-            "with the request payload rather than through a mutable side-channel (G5)."
+            "Optional per-request LLM options carried with this message, so options "
+            "travel with the request payload rather than through a mutable side-channel "
+            "(G5). A changed option such as tool_choice voids Anthropic's message cache."
         ),
     )
 

@@ -343,8 +343,9 @@ class AnthropicChatModel(HttpChatModel):
         objects=["auto", "off"],
         default="auto",
         doc=(
-            "'auto': Anthropic's automatic caching plus a fixed breakpoint after the "
-            "leading system messages. 'off': no cache markers."
+            "'auto': Anthropic's automatic caching plus a breakpoint at the end of each "
+            "rarely-changing band of the leading system messages (static, frozen, note; "
+            "the end of them all when none is tagged). 'off': no cache markers."
         ),
     )
     cache_ttl = param.Selector(objects=["5m", "1h"], default="5m", doc="How long a cache entry lives")
@@ -371,23 +372,21 @@ class AnthropicChatModel(HttpChatModel):
         return f"{self.base_url.rstrip('/')}/v1/messages", headers
 
     def _request(self, messages: list[MessagePayload], stream: bool) -> tuple[str, dict[str, str], dict[str, Any]]:
-        system, wire_messages = to_anthropic_messages(messages)
+        cache_control = None
+        if self.cache == "auto":
+            cache_control = {"type": "ephemeral"}
+            if self.cache_ttl == "1h":
+                cache_control["ttl"] = "1h"
+        # Breakpoints at the ends of the rarely-changing bands: a later band changing
+        # (a checkpoint's new note) still reads everything before it from the cache.
+        system, wire_messages = to_anthropic_messages(messages, cache_control=cache_control)
         body: dict[str, Any] = {
             "model": self.model_name,
             "max_tokens": self.max_tokens,
             "messages": wire_messages,
             "stream": stream,
         }
-        cache_control = None
-        if self.cache == "auto":
-            cache_control = {"type": "ephemeral"}
-            if self.cache_ttl == "1h":
-                cache_control["ttl"] = "1h"
         if system:
-            if cache_control:
-                # A fixed read point after the system prompt: still a hit when the
-                # history window has been trimmed.
-                system[-1]["cache_control"] = dict(cache_control)
             body["system"] = system
         if self.tools:
             body["tools"] = to_anthropic_tools(self.tools)

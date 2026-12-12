@@ -1,11 +1,13 @@
 """
-What lives for one turn, and a window whose start moves only between turns.
+A window that only grows at its end, and changes only when its start moves.
 
-A user message starts a turn. A message with ``lifetime="turn"`` (the gateway's
-notice) sits where it arrived until then and is never stored; a reply's
-``reasoning`` is shown during its turn and left out of earlier turns, by copy.
-With ``trim_to_fraction`` the window's first message moves only when a turn
-starts, so within a turn every request only appends.
+A user message starts a turn. With ``trim_to_fraction`` the window's first
+message moves only when a turn starts and the window has outgrown its limit;
+until then every request repeats the one before it. A message with
+``lifetime="window"`` (the gateway's notice) and a reply's ``reasoning`` stay
+where they arrived until that move; then earlier turns are fixed as shown, the
+notices gone and the reasoning left out. A sliding window (no
+``trim_to_fraction``) moves at every request.
 """
 
 import tempfile
@@ -34,33 +36,42 @@ def _say(role: str, content: str, **params) -> MessagePayload:
 
 
 def _notice(content: str) -> MessagePayload:
-    return _say("system", content, lifetime="turn")
+    return _say("system", content, lifetime="window")
 
 
-def test_a_turn_message_stays_in_place_until_the_next_user_message():
-    model = _model()
+def _fixed(**params) -> HistoryHandlerModel:
+    return _model(trim_to_fraction=0.5, **params)
+
+
+def test_a_window_message_stays_in_place_until_the_window_moves():
+    model = _fixed(context_token_limit=60)
     model.load_entries([_say("user", "q1"), _notice("notice 1")])
     model.load_entries([_say("assistant", "calling"), _notice("notice 2")])
-
     assert _contents(model) == ["q1", "notice 1", "calling", "notice 2"]
 
     model.load_entries([_say("user", "q2")])
-    assert _contents(model) == ["q1", "calling", "q2"]
+    assert _contents(model) == ["q1", "notice 1", "calling", "notice 2", "q2"]
+
+    model.load_entries([_say("assistant", "a2 " + "word " * 60)])
+    model.load_entries([_say("user", "q3")])
+    # The window outgrew its limit: it moved, and the earlier notices left with the move.
+    assert "notice 1" not in _contents(model) and "notice 2" not in _contents(model)
+    assert all(not entry.payload.model.lifetime == "window" for entry in model.history)
     assert model.history_token_count == sum(entry.raw_token_count for entry in model.history)
 
 
 @pytest.mark.asyncio
-async def test_a_turn_message_is_never_stored():
+async def test_a_window_message_is_stored_until_it_leaves():
     with tempfile.TemporaryDirectory() as tmp:
         store = SQLiteHistoryStore(db_path=str(Path(tmp) / "turn.db"))
-        model = _model(persist=True, history_store=store)
+        model = _fixed(persist=True, history_store=store)
         await model.await_store_ready()
         model.load_entries([_say("user", "q1"), _notice("notice")])
         model.load_entries([_say("assistant", "a1"), _say("user", "q2")])
         await model.flush_store()
 
         stored = [record.payload_data["content"] for record in await store.load_records()]
-        assert stored == ["q1", "a1", "q2"]
+        assert stored == ["q1", "notice", "a1", "q2"]
 
 
 @pytest.mark.asyncio
@@ -80,20 +91,50 @@ async def test_a_notice_through_the_ingest_door_emits_nothing():
     assert _contents(history.model) == ["Round 1."]
 
 
-def test_reasoning_is_shown_in_its_turn_and_left_out_of_earlier_ones():
+def test_reasoning_stays_until_the_window_moves():
+    reasoning = {"provider": "anthropic", "content": [{"type": "thinking", "signature": "s"}]}
+    reply = _say("assistant", "a1", reasoning=reasoning)
+    model = _fixed(context_token_limit=60)
+    model.load_entries([_say("user", "q1"), reply])
+    assert model.get_context_payloads()[1] is reply
+
+    model.load_entries([_say("user", "q2")])
+    assert model.get_context_payloads()[1] is reply
+
+    model.load_entries([_say("assistant", "a2 " + "word " * 60), _say("user", "q3")])
+    shown = {payload.model.content: payload for payload in model.get_context_payloads()}
+    if "a1" in shown:
+        assert shown["a1"] is not reply and shown["a1"].model.reasoning is None
+    # The ledger's own record is finished and never changes.
+    assert reply.model.reasoning == reasoning
+
+
+def test_a_sliding_window_leaves_reasoning_out_of_earlier_turns():
     reasoning = {"provider": "anthropic", "content": [{"type": "thinking", "signature": "s"}]}
     reply = _say("assistant", "a1", reasoning=reasoning)
     model = _model()
     model.load_entries([_say("user", "q1"), reply])
-
     assert model.get_context_payloads()[1] is reply
 
     model.load_entries([_say("user", "q2")])
     shown = model.get_context_payloads()[1]
     assert shown is not reply
     assert (shown.model.content, shown.model.reasoning, shown.finished) == ("a1", None, True)
-    # The ledger's own record is finished and never changes.
-    assert reply.model.reasoning == reasoning
+
+
+def test_records_carry_the_window_so_a_rebuilt_one_sends_the_same_bytes():
+    from pyllments.payloads.message.chat_completions import to_chat_completions
+
+    reasoning = {"provider": "anthropic", "content": [{"type": "thinking", "signature": "s"}]}
+    model = _fixed(context_token_limit=80)
+    _turns(model, 3)
+    model.load_entries([_say("assistant", "thinking", reasoning=reasoning), _notice("notice")])
+    _turns(model, 2, start=3)
+    before = to_chat_completions(model.get_context_payloads())
+
+    rebuilt = _fixed(context_token_limit=80)
+    rebuilt.load_records(model.export_records())
+    assert to_chat_completions(rebuilt.get_context_payloads()) == before
 
 
 def _turns(model: HistoryHandlerModel, count: int, start: int = 0) -> None:

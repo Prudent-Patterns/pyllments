@@ -31,6 +31,7 @@ class MessagePayload(Payload):
             tokens_source=model.tokens_source,
             model_name=model.model_name,
             lifetime=model.lifetime,
+            band=model.band,
             mode='atomic',
         )
 

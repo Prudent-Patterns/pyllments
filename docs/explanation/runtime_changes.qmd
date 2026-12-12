@@ -45,3 +45,50 @@ a `ProviderError` of that kind, before output or after the words in `after`.
 `Run.replies` (the provider replies, one per round begun) and
 `Run.tool_lines()` (billable tool usage by round) replace reads of private
 fields. `ChatGatewayModel.latest_turn()` returns the newest turn's state.
+
+## 3. The prompt only grows at its end between checkpoints
+
+**Why.** OpenAI, Anthropic, Gemini and Meta all cache a prompt by its exact
+prefix; any byte that changes bills everything after it at the full input
+price. Three habits changed earlier parts of the prompt at every turn: the
+gateway's notices left at the next turn, earlier turns lost their reasoning,
+and the last round switched `tool_choice` (which voids Anthropic's message
+cache). Each is gone.
+
+**`MessageModel.lifetime`** is `"durable"` or `"window"` (was `"turn"`). A
+window message (the gateway's notice) stays where it arrived until the
+window next moves, then leaves. It is stored and exported like any entry.
+
+**`MessageModel.band`** says where a message sits in a prompt laid out by how
+often each part changes, rarest first: `static` (same for every conversation),
+`frozen` (fixed when the conversation opens), `note` (changes at a checkpoint),
+`history` (the default; only grows at its end). `ContextBuilderElement`
+constants take a `band` key. The Anthropic backend puts a cache breakpoint at
+the end of each of the first three (at most three, plus automatic caching at
+the end), so a new note still reads the static and frozen parts from cache.
+
+**History handler (fixed-start window, `trim_to_fraction` set).** Nothing
+earlier changes between moves of the window's start. At a move (a turn that
+starts with the window over its limit, or the round-0 context-too-long
+retry), window messages of earlier turns leave and each earlier entry still in
+the window is fixed as the model will see it: its projection tier, without
+reasoning (`HistoryEntry.view`). Projection tiers therefore apply only at a
+move, never per request. A sliding window (no `trim_to_fraction`) moves at
+every request and keeps its old behaviour.
+
+**Records carry the window.** `export_records()` marks the window's first
+entry (`window_start`) and carries each fixed `view`; messages keep their
+`reasoning`, `lifetime` and `band`. `load_records()` restores them without
+re-cutting, so a flow rebuilt from records (a Durable Object waking up) sends
+byte-for-byte the request it would have sent. Records from before this change
+are cut once, as a new turn would.
+
+**Gateway.** `turn_notice_output` emits the notice with `lifetime="window"`
+and no `request_options`. On a last round the notice says tools are off; the
+request's settings stay the same, and a call made anyway is denied with a
+reason (then fails the turn, as before).
+
+**Proof.** `tests/flows/test_cache_stable_prompt.py`: across tool rounds and
+turns every request starts with the previous one; constants tagged `static`
+and `frozen` each get a breakpoint; a flow rebuilt from records sends the same
+request as one that never stopped.

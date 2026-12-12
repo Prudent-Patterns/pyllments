@@ -48,9 +48,35 @@ def _user_turn(blocks: list[dict[str, Any]]) -> dict[str, Any]:
     return {"role": "user", "content": blocks}
 
 
-def to_anthropic_messages(payloads: Iterable[Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+_CACHED_BANDS = ("static", "frozen", "note")
+
+
+def _mark_band_ends(
+    system: list[dict[str, Any]], bands: list[str], cache_control: dict[str, Any]
+) -> None:
+    """A cache breakpoint on the last system block of each band that changes rarely.
+
+    At most three (static, frozen, note), leaving the fourth Anthropic allows for
+    automatic caching at the end. Untagged system blocks get one at their end.
+    """
+    marked = False
+    for band in _CACHED_BANDS:
+        last = max((i for i, found in enumerate(bands) if found == band), default=None)
+        if last is not None:
+            system[last]["cache_control"] = dict(cache_control)
+            marked = True
+    if not marked and system:
+        system[-1]["cache_control"] = dict(cache_control)
+
+
+def to_anthropic_messages(
+    payloads: Iterable[Any], *, cache_control: dict[str, Any] | None = None
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """
     ``(system, messages)`` for a Messages request.
+
+    With ``cache_control``, the leading system blocks get a cache breakpoint at
+    the end of each rarely-changing band (see ``MessageModel.band``).
 
     Consecutive user-side entries (tool results, then any text) share one user
     turn, results first, as Anthropic requires. A system message after the
@@ -58,16 +84,22 @@ def to_anthropic_messages(payloads: Iterable[Any]) -> tuple[list[dict[str, Any]]
     last or followed by an assistant turn; anywhere else it is sent as user
     text, the only place Anthropic accepts it.
     """
+    payloads = list(payloads)
     entries = message_entries(payloads)
     roles = [entry["role"] for entry, _ in entries]
 
     system: list[dict[str, Any]] = []
+    bands: list[str] = []
     index = 0
+    # Leading system entries are message payloads, one entry each, so they line up.
     while index < len(entries) and roles[index] in _SYSTEM_ROLES:
         text = entries[index][0].get("content") or ""
         if text:
             system.append({"type": "text", "text": text})
+            bands.append(getattr(payloads[index].model, "band", "history"))
         index += 1
+    if cache_control:
+        _mark_band_ends(system, bands, cache_control)
 
     messages: list[dict[str, Any]] = []
 

@@ -29,11 +29,13 @@ class HistoryHandlerElement(Element):
     """
     Canonical timeline manager: raw ledger, tiered projection, summarization candidates.
 
-    A user message starts a turn. A message whose ``lifetime`` is ``"turn"`` (the
-    gateway's notice) stays where it arrived while its turn runs and leaves when
-    the next one starts; it is never stored. A reply's ``reasoning`` lives for its
-    turn too: the projection shows earlier turns as copies without it. Nothing a
-    turn has already shown the model changes while that turn runs.
+    A user message starts a turn. With ``trim_to_fraction`` set, the window's
+    first entry stays put and the window only grows at its end, across turns, so
+    every request repeats the one before it and a provider's prompt cache keeps
+    matching. Earlier turns change only when the window moves (a checkpoint):
+    then window-lifetime messages such as the gateway's notices leave, and each
+    earlier entry still shown is fixed as the model will see it until the next
+    move (its projection tier, without reasoning). Records carry that state.
 
     Ports
     -----

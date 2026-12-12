@@ -44,6 +44,7 @@ def message2message(payload, role=None):
             mode=payload.model.mode,
             timestamp=payload.model.timestamp,
             lifetime=payload.model.lifetime,
+            band=payload.model.band,
             request_options=dict(payload.model.request_options) if payload.model.request_options else None,
         )
     return payload
@@ -64,6 +65,7 @@ def message_list2message(payload, role=None):
                 mode=msg.model.mode,
                 timestamp=msg.model.timestamp,
                 lifetime=msg.model.lifetime,
+                band=msg.model.band,
                 request_options=dict(msg.model.request_options) if msg.model.request_options else None,
             )
             for msg in payload

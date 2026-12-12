@@ -64,6 +64,13 @@ def _serialize_message(payload: MessagePayload) -> dict:
         data["usage"] = model.usage.to_dict()
     if model.model_name is not None:
         data["model_name"] = model.model_name
+    # Kept so a window rebuilt from its records sends the bytes it sent before.
+    if model.reasoning:
+        data["reasoning"] = model.reasoning
+    if model.lifetime != "durable":
+        data["lifetime"] = model.lifetime
+    if model.band != "history":
+        data["band"] = model.band
     return data
 
 
@@ -90,6 +97,9 @@ def _deserialize_message(data: dict) -> MessagePayload:
         kwargs["usage"] = data["usage"]
     if data.get("model_name") is not None:
         kwargs["model_name"] = data["model_name"]
+    for key in ("reasoning", "lifetime", "band"):
+        if data.get(key) is not None:
+            kwargs[key] = data[key]
     return MessagePayload(**kwargs)
 
 

@@ -70,7 +70,7 @@ def test_one_shot_options_count_as_a_settings_change():
     notice = MessagePayload(
         role="system",
         content="Words now.",
-        lifetime="turn",
+        lifetime="window",
         request_options={"tool_choice": "none"},
     )
     response = llm._generate_with_options([_user("one"), MessagePayload(role="assistant", content="a"), notice])
