@@ -249,6 +249,12 @@ class HistoryHandlerModel(Model):
             )
             note["note"] = True
             exported.append(note)
+        # The floor's own entry may have left at the move: the newest before it
+        # marks the same place.
+        floor_seq = max(
+            (entry.seq for entry in self.history if entry.seq <= self._anchor_floor_seq),
+            default=None,
+        )
         for entry in self.history:
             record = payload_to_record(
                 entry.entry_id,
@@ -270,7 +276,7 @@ class HistoryHandlerModel(Model):
             }
             if entry.seq == self._window_start_seq:
                 item["window_start"] = True
-            if entry.seq == self._anchor_floor_seq:
+            if entry.seq == floor_seq:
                 item["anchor_floor"] = True
             if entry.view is not None:
                 item["view"] = payload_to_dict(

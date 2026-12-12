@@ -127,6 +127,10 @@ async def test_a_checkpoint_note_is_written_on_the_cached_prompt_and_replaces_th
     assert side[-1]["role"] == "user" and "note" in side[-1]["content"]
 
     history.model.apply_checkpoint(note_reply.model.content, plan)
+    # Saved at once (as the host does) and loaded cold: measured the same.
+    cold, _cold_llm, _cold_tools = _flow(["x"], context_token_limit=250)
+    cold.load(flow.records())
+    assert cold.history.model._current_window_size() == history.model._current_window_size()
     await _turns(flow, tools, ["Question three?"])
     turn_three = llm.model.request_payloads[-1]
     assert [p.model.band for p in turn_three[:3]] == ["static", "frozen", "note"]
@@ -139,6 +143,9 @@ async def test_a_checkpoint_note_is_written_on_the_cached_prompt_and_replaces_th
     rebuilt, _llm, _tools = _flow(["x"], context_token_limit=250)
     rebuilt.load(flow.records())
     assert rebuilt.history.model.note.model.content == "So far: two questions answered."
+    # Measured the same after a cold start: a reply from before the cut does not anchor.
+    assert rebuilt.history.model._current_window_size() == history.model._current_window_size()
+    assert rebuilt.history.model.plan_checkpoint(0.4) is None
     assert [p.model.content for p in rebuilt.history.model.get_context_payloads()] == [
         p.model.content for p in history.model.get_context_payloads()
     ]
@@ -162,3 +169,20 @@ async def test_a_window_sized_from_the_providers_count_leaves_out_the_rest_of_th
     assert whole >= 1500, "anchored on the provider's count of the whole request"
     history.outside_tokens = 1200
     assert history._current_window_size() == whole - 1200
+
+
+async def test_after_a_checkpoint_a_cold_start_does_not_anchor_on_a_reply_from_before_it():
+    usage = {"input_tokens": 5000, "output_tokens": 10}
+    script = [{"content": "One.", "usage": usage}, {"content": "Two.", "usage": usage}]
+    flow, _llm, tools = _flow(script, context_token_limit=4000)
+    await _turns(flow, tools, ["First?", "Second?"])
+    history = flow.history.model
+    assert history._current_window_size() > 4000, "anchored on the reported count"
+    plan = history.plan_checkpoint(0.4, force=True)
+    history.apply_checkpoint("So far: two questions.", plan)
+    warm = history._current_window_size()
+    assert warm < 4000, "the reply from before the cut no longer anchors"
+
+    cold, _llm2, _tools2 = _flow(["x"], context_token_limit=4000)
+    cold.load(flow.records())
+    assert cold.history.model._current_window_size() == warm
