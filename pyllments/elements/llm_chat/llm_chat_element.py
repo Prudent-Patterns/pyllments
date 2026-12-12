@@ -83,7 +83,7 @@ class LLMChatElement(Element):
         self._tools_input_setup()
 
     def _extract_model_params(self, params: dict) -> dict:
-        element_param_names = {'backend', 'generate_content_on_emit', 'provider_params'}
+        element_param_names = {'backend', 'generate_content_on_emit', 'provider_params', 'media_resolver'}
         return {
             key: value
             for key, value in params.items()
